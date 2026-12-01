@@ -1,6 +1,6 @@
 ARG BUILDKIT_SBOM_SCAN_STAGE=builder
 # Update the base digest and package snapshot together in a reviewed PR.
-FROM ubuntu:26.04@sha256:da6fc2be547864451aa253836dd926da33623312df4a9a243e35dc877c378a78 AS pinned-base
+FROM ubuntu:26.04@sha256:d66b366dac61b575bee2aef07e9c26e8070096fbe84a3d4d3eb0da069b5d76db AS pinned-base
 # The minimal base lacks HTTPS trust roots. BuildKit fetches this Ubuntu
 # package with TLS and checks its pinned hash before APT contacts the snapshot.
 ADD --checksum=sha256:f7025ab9b24cd73215510931037b02d6960d89584d0d00afba81851abdbe6ef1 \

@@ -2,9 +2,11 @@
 import copy
 import hashlib
 from pathlib import Path
+import struct
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import rc_xrm_recovery as xrm
@@ -84,6 +86,30 @@ class RecoveryEvidence(unittest.TestCase):
             record["received_mono_ns"] = record["pulses"][2]["received_mono_ns"] = deadline + 1
             with self.assertRaisesRegex(ValueError, "deadline missed"):
                 self.check(record)
+
+    def test_recovery_pipe_wait_uses_restoration_deadline(self):
+        for case, arrival_s, limit_s in (("single", 17, 20), ("repeated", 45, 45)):
+            record = valid_xrm(self.identity, "early", case)
+            restored = record["restored_mono_ns"]
+            fresh = record["pulses"][2]
+            arrival = restored + arrival_s * xrm.NS
+            data = xrm.pulse(fresh["sequence"])
+            stream = mock.Mock()
+            stream.read1.side_effect = [struct.pack("=Q", arrival), data]
+            # The first read for the single fault needs more than 15 seconds.
+            # The payload follows the timestamp in a second pipe read.
+            times = [fresh["generated_mono_ns"], arrival + xrm.NS]
+            with mock.patch.object(xrm, "now", side_effect=times), \
+                    mock.patch.object(xrm.select, "select", return_value=([stream], [], [])) as wait:
+                received, digest = xrm.monitor_receipt(stream, data, case, restored)
+            waits = [call.args[3] for call in wait.call_args_list]
+            self.assertGreaterEqual(waits[0], (arrival - times[0]) / xrm.NS)
+            self.assertEqual(waits, [(restored + (limit_s + 2) * xrm.NS - t) / xrm.NS for t in times])
+            self.assertEqual(received, arrival)
+            record.update(received_mono_ns=received, end_mono_ns=arrival + 3*xrm.NS)
+            fresh.update(received_mono_ns=received, pva_sha256=digest)
+            record["pulses"][3].update(generated_mono_ns=arrival + 2*xrm.NS, received_mono_ns=arrival + 2*xrm.NS + 1)
+            self.check(record)
 
     def test_reject_unproven_recovery(self):
         valid = valid_xrm(self.identity, "early", "repeated")

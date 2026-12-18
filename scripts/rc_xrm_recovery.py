@@ -152,6 +152,25 @@ def now():
     return time.clock_gettime_ns(time.CLOCK_MONOTONIC)
 
 
+def monitor_receipt(stream, expected, case, restored_mono_ns=None):
+    if restored_mono_ns is None:
+        deadline = now() + 15 * NS
+    else:
+        # Allow two seconds to forward the timestamp and payload through
+        # the pipe. validate_pulses applies the limit to the PVA receipt.
+        deadline = restored_mono_ns + (LIMITS[case] + 2) * NS
+    packet = bytearray()
+    while len(packet) < 8 + PULSE_BYTES:
+        remaining = max(0, deadline - now()) / NS
+        contract.require(select.select([stream], [], [], remaining)[0], "XRM monitor timed out")
+        chunk = stream.read1(8 + PULSE_BYTES - len(packet))
+        contract.require(chunk, "XRM monitor closed before a complete pulse")
+        packet.extend(chunk)
+    raw = packet[8:]
+    contract.require(raw == expected, "stale or corrupt XRM monitor pulse")
+    return struct.unpack_from("=Q", packet)[0], hashlib.sha256(raw).hexdigest()
+
+
 def listen(endpoint):
     server = socket.socket()
     server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -228,17 +247,13 @@ def simulate(folder, case, probe, pva, start_capture=None):
             sequence += 1
             return now(), pulse(sequence)
 
-        def deliver(connection):
+        def deliver(connection, restored_mono_ns=None):
             generated, data = generate()
             connection.settimeout(3)
             connection.sendall(data)
-            contract.require(select.select([monitor.stdout], [], [], 15)[0], "XRM monitor timed out")
-            arrival = monitor.stdout.read(8)
-            raw = monitor.stdout.read(PULSE_BYTES)
-            contract.require(len(arrival) == 8 and raw == data, "missing, stale or corrupt XRM monitor pulse")
+            arrival, digest = monitor_receipt(monitor.stdout, data, case, restored_mono_ns)
             result["pulses"].append(dict(sequence=sequence, generated_mono_ns=generated,
-                                         received_mono_ns=struct.unpack("=Q", arrival)[0],
-                                         pva_sha256=hashlib.sha256(raw).hexdigest()))
+                                         received_mono_ns=arrival, pva_sha256=digest))
 
         deliver(first)
         deliver(first)
@@ -264,7 +279,7 @@ def simulate(folder, case, probe, pva, start_capture=None):
             result["unsent_mono_ns"].append(generate()[0])
         second = stack.enter_context(listener.accept()[0])
         result["connected_mono_ns"] = now()
-        deliver(second)
+        deliver(second, result["restored_mono_ns"])
         result.update(sequence=sequence, received_mono_ns=result["pulses"][-1]["received_mono_ns"])
         deliver(second)
         contract.require(monitor.wait(timeout=5) == 0, "XRM PVA monitor failed")

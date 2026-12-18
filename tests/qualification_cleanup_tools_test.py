@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 from types import SimpleNamespace
 import tempfile
+import threading
 import sys
 import unittest
 from unittest.mock import patch
@@ -166,7 +167,8 @@ class PlannedCleanupTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "unowned network"):
             self.scope.create("ioc", "fixture", [], network_container="foreign")
         ioc = self.scope.create("ioc", "fixture", [], network_container="tools")
-        create = next(event for event in self.daemon.events if "--pull=never" in event)
+        create = next(event for event in self.daemon.events if "container:" + tools in event)
+        self.assertIn("--pull=never", create)
         self.assertEqual(create[create.index("--network") + 1], "container:" + tools)
         self.assertNotIn("--network-alias", create)
         self.clean()
@@ -182,6 +184,7 @@ class PlannedCleanupTests(unittest.TestCase):
         creates = [event for event in self.daemon.events if event[:2] == ("docker", "create")]
         self.assertEqual(len(creates), 4)
         for event in creates:
+            self.assertIn("--pull=never", event)
             if collector.REDIS_IMAGE in event:
                 self.assertIn("/data:rw,noexec,nosuid,nodev,size=16m,mode=1777", event)
                 self.assertEqual(event[event.index("--workdir") + 1], "/data")
@@ -193,6 +196,111 @@ class PlannedCleanupTests(unittest.TestCase):
         self.scope.images.clear()
         self.scope.close()
         self.assertEqual(self.daemon.containers, {})
+
+    def test_worker_cli_stops_a_long_exec_on_cancellation(self):
+        import subprocess
+        cancelled = threading.Event()
+        with patch.object(collector.subprocess, "Popen") as launch:
+            process = launch.return_value
+            process.poll.return_value = None
+            def blocked(timeout):
+                self.assertLessEqual(timeout, 0.25)
+                cancelled.set()
+                raise subprocess.TimeoutExpired(["docker", "exec"], timeout)
+            process.communicate.side_effect = blocked
+            with self.assertRaisesRegex(ValueError, "worker cancelled"):
+                collector.worker_exec(("docker", "exec", "owned"), 145, cancelled)
+            process.kill.assert_called_once_with()
+            process.wait.assert_called_once_with(timeout=5)
+
+    def test_xrm_worker_hands_off_before_scope_cleanup(self):
+        import rc_xrm_recovery
+        self.scope.start()
+        for role in ("redis", "tools", "ioc"):
+            self.scope.create(role, "fixture", [])
+        runtime = collector.Collector(self.scope, IDENTITY, {}, {}, {})
+        (self.folder / "timing").mkdir()
+        entered = threading.Event()
+        errors = []
+        def blocked(*args, **kwargs):
+            if args[:2] == ("docker", "exec"):
+                if kwargs.get("timeout") == 145:
+                    entered.set()
+                    self.assertIs(kwargs.get("cancelled"), runtime.cancelled)
+                    self.assertTrue(runtime.cancelled.wait(timeout=5))
+                raise ValueError("worker cancelled")
+            return self.daemon.command(*args, **kwargs)
+        def work():
+            try:
+                rc_xrm_recovery.run_xrm(self.scope, IDENTITY, "early")
+            except Exception as error:
+                errors.append(str(error))
+        with patch.object(collector, "command", side_effect=blocked), \
+                patch.object(rc_xrm_recovery, "private_ip", return_value="172.18.0.2"):
+            runtime.worker = self.scope.worker = threading.Thread(target=work, daemon=True)
+            self.scope.worker_cancelled = runtime.cancelled
+            runtime.worker.start()
+            try:
+                self.assertTrue(entered.wait(timeout=5))
+                with self.assertRaisesRegex(ValueError, "worker still owns"):
+                    self.scope.close()
+                self.assertTrue({"xrm", "capture"}.issubset(self.scope.containers))
+            finally:
+                runtime.stop()
+        self.assertFalse(runtime.worker.is_alive())
+        self.assertEqual(errors, ["worker cancelled"])
+        self.assertEqual(set(self.scope.containers), {"tools", "redis", "ioc"})
+        self.scope.close()
+        self.assertFalse(self.daemon.containers)
+
+    def test_join_timeout_defers_to_workflow_cleanup(self):
+        prepare = (dict(IDENTITY), {}, {}, {})
+        with patch.object(collector, "prepare", return_value=prepare), patch.object(collector, "Scope") as scope, \
+             patch.object(collector, "Collector") as runtime, \
+             patch.object(collector, "command", return_value=json.dumps([dict(Os="linux", Architecture="amd64")])):
+            runtime.return_value.collect.side_effect = ValueError("failed observation")
+            runtime.return_value.stop.side_effect = ValueError("qualification worker failed to stop")
+            runtime.return_value.worker.is_alive.return_value = True
+            with self.assertRaisesRegex(ValueError, "failed observation"):
+                collector.run(SimpleNamespace(output=self.folder))
+            scope.return_value.close.assert_not_called()
+        evidence = json.loads((self.folder / "cleanup-errors.json").read_text())
+        self.assertIn("cleanup deferred", evidence["cleanup"][-1])
+        self.assertFalse((self.folder / "qualification.json").exists())
+        self.clean()
+
+    def test_digest_pull_once_and_require_unchanged_local_image_id(self):
+        contract = collector.contract
+        records = [dict(IDENTITY, image=contract.IMAGE_REPOSITORY + "@sha256:" + digit * 64,
+                        version=version, revision=digit * 40) for digit, version in (("a", contract.RC1), ("b", "0.9.0"))]
+        runtime = collector.Collector(self.scope, *records, {}, {})
+        pulls, images = [], {}
+        for record in records:
+            labels = {"org.opencontainers.image." + key: value for key, value in dict(
+                version=record["version"], revision=record["revision"], source=contract.SOURCE, licenses="BSD-3-Clause").items()}
+            images[record["image"]] = dict(Id="sha256:" + record["revision"][0] * 64, RepoDigests=[record["image"]],
+                                          Os="linux", Architecture="amd64", Config=dict(Labels=labels))
+        def registry(*args, **kwargs):
+            if args[:2] == ("docker", "pull"):
+                pulls.append(args[-1])
+                return ""
+            self.assertEqual(args[:3], ("docker", "image", "inspect"))
+            return json.dumps([images[args[-1]]])
+        with patch.object(collector, "command", side_effect=registry):
+            for record in records * 3:
+                runtime.image(record)
+            images[records[1]["image"]]["Id"] = "sha256:" + "c" * 64
+            with self.assertRaisesRegex(ValueError, "image ID changed"):
+                runtime.image(records[1])
+            images[records[0]["image"]]["RepoDigests"] = []
+            with self.assertRaisesRegex(ValueError, "expected digest"):
+                runtime.image(records[0])
+        self.assertEqual(pulls, [record["image"] for record in records])
+        self.scope.start()
+        with self.assertRaisesRegex(ValueError, "created IOC image differs"):
+            self.scope.create("ioc", records[0]["image"], [])
+        self.assertFalse(any(event[:2] == ("docker", "start") for event in self.daemon.events))
+        self.clean()
 
     def test_builder_metadata_creation_with_lost_return_is_recovered_before_bootstrap(self):
         self.daemon.lost = "builder"

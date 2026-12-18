@@ -361,6 +361,7 @@ class ProofFixture:
                 observations[-1]["inspect"]["Image"] = "sha256:" + ("f" if index == 1 else "e") * 64
         for version, image in ((self.rollback_version, self.rollback_image), (self.identity["version"], IMAGE)):
             write(self.directory / ("rollback/check-" + version + ".json"), dict(Config=dict(Image=image),
+                Image="sha256:" + ("f" if image == IMAGE else "e") * 64,
                 Args=["--check-config", "/fixture/config.json"], State=dict(Status="exited", ExitCode=0)))
         write(self.directory / "rollback/report.json", dict(self.identity, candidate_image=IMAGE, baseline_image=self.rollback_image,
             baseline_version=self.rollback_version, saved_before_candidate=True, compatibility_checks=[self.rollback_version, self.identity["version"]],
@@ -1071,8 +1072,8 @@ class RcQualificationTests(unittest.TestCase):
         for index in range(3):
             self.reject_change("rollback/report.json", lambda report:
                 report["observations"][index]["pva"].pop("denied_put"), "administrative write denial")
-        self.reject_change("rollback/report.json", lambda report:
-            report["observations"][1]["inspect"].update(Image="sha256:" + "0"*64), "same candidate soak")
+            self.reject_change("rollback/report.json", lambda report:
+                report["observations"][index]["inspect"].update(Image="sha256:" + "0"*64), "local image ID changed")
         self.reject_change("rollback/report.json", lambda report:
             report["observations"][2].update(utc=utc(80000)), "same candidate soak")
 

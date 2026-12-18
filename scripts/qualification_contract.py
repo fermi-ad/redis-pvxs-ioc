@@ -822,11 +822,17 @@ def validate_rollback(directory, item, identity, api, qualification_run):
         require(saved == restored == report.get(kind + "_sha256"), "rollback did not restore saved compatible " + kind + " bytes")
     require(report.get("saved_before_candidate") is True and report.get("compatibility_checks") == [version, identity["version"]],
             "saved configuration lacks both actual compatibility checks")
+    image_ids = {}
     for expected in (baseline, identity):
         check = read(directory, "rollback/check-" + expected["version"] + ".json")
         require(check.get("Config", {}).get("Image") == expected["image"]
                 and check.get("State", {}).get("ExitCode") == 0 and check.get("State", {}).get("Status") == "exited"
                 and check.get("Args") == ["--check-config", "/fixture/config.json"], "actual saved-config compatibility check missing or failed")
+        if identity["version"] == RC1:
+            identifier = check.get("Image", "")
+            require(re.fullmatch("sha256:[0-9a-f]{64}", identifier) and identifier not in image_ids.values(),
+                    "missing or duplicate rollback check image ID")
+            image_ids[expected["image"]] = identifier
     sequence = report.get("observations", [])
     require(len(sequence) == 3 and [s.get("phase") for s in sequence] == ["baseline-before", "candidate", "baseline-restored"],
             "rollback sequence incomplete")
@@ -856,6 +862,7 @@ def validate_rollback(directory, item, identity, api, qualification_run):
                 "rollback observation is outside authenticated qualification run")
         validate_probe(observation["pva"], legacy=identity["version"] != RC1 or index != 1)
         if identity["version"] == RC1:
+            require(inspected.get("Image") == image_ids[expected["image"]], "rollback local image ID changed")
             require(observation["pva"].get("denied_put") == "SYS:qualification:config:reload",
                     "rollback lacks an explicit administrative write denial")
     require(sequence[2]["pva"]["scalar"] > sequence[1]["pva"]["scalar"] and

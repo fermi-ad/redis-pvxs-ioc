@@ -41,7 +41,33 @@ def write(path, value):
     path.write_text(json.dumps(value, indent=2, allow_nan=False) + "\n")
 
 
-def command(*argv, timeout=30, log=None):
+def worker_exec(argv, timeout, cancelled):
+    """Bound the Docker CLI wait even during a long XRM recovery trial."""
+    contract.require(not cancelled.is_set(), "qualification worker cancelled")
+    process = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    deadline = time.monotonic() + timeout
+    try:
+        while True:
+            contract.require(not cancelled.is_set(), "qualification worker cancelled")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise subprocess.TimeoutExpired(argv, timeout)
+            try:
+                stdout, stderr = process.communicate(timeout=min(0.25, remaining))
+                return subprocess.CompletedProcess(argv, process.returncode, stdout, stderr)
+            except subprocess.TimeoutExpired:
+                continue
+    finally:
+        # The container-side helper can outlive docker exec. Cancellation
+        # fails the run and the owner removes the entire private runtime.
+        if process.poll() is None:
+            process.kill()
+            process.wait(timeout=5)
+        process.stdout.close()
+        process.stderr.close()
+
+
+def command(*argv, timeout=30, log=None, cancelled=None):
     if log:
         # Docker build output is bounded too; losing a log invalidates the run.
         with log.open("xb") as stream:
@@ -68,7 +94,8 @@ def command(*argv, timeout=30, log=None):
                     process.wait(timeout=5)
                 process.stdout.close()
         return ""
-    result = subprocess.run(argv, text=True, capture_output=True, timeout=timeout)
+    result = (worker_exec(argv, timeout, cancelled) if cancelled is not None
+              else subprocess.run(argv, text=True, capture_output=True, timeout=timeout))
     contract.require(len(result.stdout) + len(result.stderr) <= 8 * 1024**2, "command output exceeds bound")
     contract.require(result.returncode == 0, "command failed: " + " ".join(argv[:3]) + ": " + result.stderr[-2000:])
     return result.stdout.strip()
@@ -180,6 +207,9 @@ class Scope:
     def __init__(self, identity, folder, persist=True):
         self.identity, self.folder = identity, folder
         self.name, self.network, self.containers, self.images = identity["scope"], None, {}, []
+        self.image_ids = {}
+        self.worker = None
+        self.worker_cancelled = None
         self.builder = None
         self.planned = dict(containers={}, network=None, builder=None, images=[])
         if persist:
@@ -351,6 +381,10 @@ class Scope:
 
     def create(self, role, image, arguments, mounts=(), memory="512m", cpus="1", network_container=None):
         contract.require(role in CONTAINER_ROLES, "unknown private role")
+        if self.worker is threading.current_thread():
+            contract.require(not self.worker_cancelled.is_set(), "qualification worker cancelled")
+        if image.startswith(contract.IMAGE_REPOSITORY + "@"):
+            contract.require(image in self.image_ids, "unverified private IOC image")
         contract.require(role not in self.containers and self.network is not None, "private role already exists")
         self.absent("container", self.name + "-" + role)
         uid, gid = os.getuid(), os.getgid()
@@ -359,8 +393,8 @@ class Scope:
         if network_container is not None:
             contract.require(network_container == "tools" and role == "ioc", "unowned network namespace")
             peer = self.own(self.containers["tools"])
-            network = ["--network", "container:" + peer["Id"], "--pull=never"]
-        argv = ["docker", "create", "--name", self.name + "-" + role, "--label", OWNER + "=" + self.name,
+            network = ["--network", "container:" + peer["Id"]]
+        argv = ["docker", "create", "--pull=never", "--name", self.name + "-" + role, "--label", OWNER + "=" + self.name,
                 *network, "--read-only", "--cap-drop", "ALL",
                 "--security-opt", "no-new-privileges", "--user", f"{uid}:{gid}",
                 "--memory", memory, "--cpus", cpus, "--pids-limit", "512" if role == "tools" else "128",
@@ -384,14 +418,18 @@ class Scope:
         contract.require(contract.CONTAINER_ID.fullmatch(container), "Docker did not return complete created ID")
         self.containers[role] = container
         self.persist()
-        self.own(container)
+        info = self.own(container)
+        if image in self.image_ids:
+            contract.require(info.get("Image") == self.image_ids[image] and info["Config"].get("Image") == image,
+                             "created IOC image differs from the verified local image")
         command("docker", "start", container)
         return container
 
     def exec(self, role, *argv, timeout=15):
         container = self.containers[role]
         self.own(container)
-        return command("docker", "exec", container, *argv, timeout=timeout)
+        cancelled = self.worker_cancelled if self.worker is threading.current_thread() else None
+        return command("docker", "exec", container, *argv, timeout=timeout, cancelled=cancelled)
 
     def remove(self, role):
         container = self.containers[role]
@@ -415,6 +453,8 @@ class Scope:
         command("docker", "pause" if paused else "unpause", container)
 
     def close(self):
+        contract.require(self.worker is None or not self.worker.is_alive(),
+                         "worker still owns the scope; defer cleanup to the separate workflow cleanup step")
         self.recover()
         failures = []
         for role in reversed(list(self.containers)):
@@ -526,6 +566,8 @@ class Collector:
     def eventually(self, predicate, seconds=20):
         deadline, last = time.monotonic() + seconds, None
         while time.monotonic() < deadline:
+            if self.worker is threading.current_thread():
+                contract.require(not self.cancelled.is_set(), "qualification worker cancelled")
             try:
                 value = predicate()
                 if value:
@@ -536,12 +578,19 @@ class Collector:
         raise ValueError("private runtime recovery timed out: " + str(last))
 
     def image(self, record):
-        command("docker", "pull", record["image"], timeout=120)
-        info = contract.parse_json(command("docker", "image", "inspect", record["image"]))[0]
+        reference = contract.immutable_image(record["image"])
+        if reference not in self.scope.image_ids:
+            command("docker", "pull", reference, timeout=120)
+        info = contract.parse_json(command("docker", "image", "inspect", reference))[0]
         contract.require((info["Os"], info["Architecture"]) == ("linux", "amd64"), "runtime platform mismatch")
+        identifier = info.get("Id", "")
+        contract.require(identifier.startswith("sha256:") and contract.HASH.fullmatch(identifier[7:])
+                         and reference in (info.get("RepoDigests") or []), "runtime image lacks the expected digest")
         labels = info["Config"].get("Labels") or {}
         for key, value in dict(version=record["version"], revision=record["revision"], source=contract.SOURCE, licenses="BSD-3-Clause").items():
             contract.require(labels.get("org.opencontainers.image." + key) == value, "runtime OCI identity mismatch")
+        contract.require(self.scope.image_ids.setdefault(reference, identifier) == identifier,
+                         "verified local IOC image ID changed")
         return info
 
     def start_ioc(self, record):
@@ -822,6 +871,7 @@ class Collector:
 
     def collect(self):
         import rc_timing
+        self.image(self.baseline)
         self.image(self.identity)
         self.proof["timing"]["startup"] = rc_timing.collect(self.scope, self.identity, self.policy, "startup")
         compatibility = self.save_compatible()
@@ -839,6 +889,7 @@ class Collector:
         candidate = self.observation(self.identity, "candidate", legacy=False)
         self.started_at, self.start_ns = utc(), time.monotonic_ns()
         self.worker = threading.Thread(target=self.workloads_loop, daemon=True)
+        self.scope.worker, self.scope.worker_cancelled = self.worker, self.cancelled
         journal = self.folder / "soak/observations.jsonl"
         # The first observation precedes controlled actions or workload threads.
         with journal.open("x") as stream:
@@ -978,7 +1029,13 @@ def run(args):
             errors.append("collector stop: " + str(error))
         finally:
             try:
-                if scope:
+                worker = getattr(collector, "worker", None)
+                if scope and worker and worker.is_alive():
+                    # Do not recover, remove or rewrite the ownership journal
+                    # from this thread. The workflow runs --cleanup only once
+                    # this collector process and its daemon worker have exited.
+                    errors.append("active worker still owns private runtime, cleanup deferred to --cleanup")
+                elif scope:
                     scope.close()
             except BaseException as error:
                 errors.append("private scope cleanup: " + str(error))

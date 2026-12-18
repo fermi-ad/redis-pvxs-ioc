@@ -46,7 +46,8 @@ RUN make -C third_party/epics-base configure.install src.install -j"$(nproc)" &&
     make -C third_party/epics-base/modules libcom.install -j"$(nproc)"
 COPY patches/pvxs/ patches/pvxs/
 COPY scripts/apply-pvxs-patches.py scripts/apply-pvxs-patches.py
-RUN python3 scripts/apply-pvxs-patches.py third_party/pvxs
+RUN python3 scripts/apply-pvxs-patches.py third_party/pvxs && \
+    python3 scripts/apply-pvxs-patches.py --check third_party/pvxs
 RUN printf 'EPICS_BASE=%s/third_party/epics-base\n' "$(pwd)" > third_party/pvxs/configure/RELEASE.local
 RUN make -C third_party/pvxs/bundle libevent
 RUN make -C third_party/pvxs configure.install setup.install src.install tools.install -j"$(nproc)"
@@ -58,12 +59,13 @@ FROM dependencies AS builder
 COPY . .
 # The source overlay includes the pristine pinned submodule files. Restore the
 # exact project extension while preserving the compiled dependency artifacts.
-RUN python3 scripts/apply-pvxs-patches.py third_party/pvxs
+RUN python3 scripts/apply-pvxs-patches.py third_party/pvxs && \
+    python3 scripts/apply-pvxs-patches.py --check third_party/pvxs
 
 # These extension tests require only Base libCom, matching the production
 # dependency build. They exercise cancellation, status and native wire state.
 RUN make -C third_party/pvxs/test/proxy -j4 && \
-    make -C third_party/pvxs/test/proxy runtests
+    make -C third_party/pvxs/test/proxy PROVE_FAILURE=false runtests
 # Qualify the wire extensions against the stock implementations already pinned
 # in Base. The reference peer remains in the builder and is not a runtime dep.
 RUN python3 tests/build_pva_native_reference.py \
@@ -130,6 +132,7 @@ COPY --from=builder /opt/runtime /opt/redis-pvxs-ioc
 COPY demo/config.yaml /etc/redis-pvxs-ioc/config.yaml
 COPY scripts/container-entrypoint.sh /opt/redis-pvxs-ioc/bin/container-entrypoint.sh
 COPY LICENSE NOTICE THIRD_PARTY_NOTICES.md /usr/share/doc/redis-pvxs-ioc/
+COPY --from=builder /opt/redis-pvxs-ioc/patches/pvxs/manifest.json /usr/share/doc/redis-pvxs-ioc/pvxs-manifest.json
 COPY --from=builder /opt/notices/ /usr/share/doc/redis-pvxs-ioc/
 
 RUN dpkg-query -W -f '${binary:Package}\t${Version}\t${Architecture}\n' | \

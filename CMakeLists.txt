@@ -220,17 +220,7 @@ if(REDIS_PVXS_IOC_ENABLE_GRPC)
   target_link_libraries(redis-pvxs-ioc-core PUBLIC bpm-query-proto)
 endif()
 
-# Require the narrow Base extension used to refresh live HAG membership.
 include(CheckCXXSourceCompiles)
-set(CMAKE_REQUIRED_INCLUDES "${EPICS_BASE}/include" "${EPICS_BASE}/include/${EPICS_COMPILER_DIR}" "${EPICS_BASE}/include/${EPICS_OS_DIR}")
-set(CMAKE_REQUIRED_LIBRARIES "${EPICS_BASE_LIB}/libCom${SHARED_LIB_EXT}")
-check_cxx_source_compiles("#include <asLib.h>\nint main() { unsigned changed = 0; return asRefreshHag(&changed); }" REDIS_PVXS_IOC_HAS_HAG_REFRESH)
-unset(CMAKE_REQUIRED_INCLUDES)
-unset(CMAKE_REQUIRED_LIBRARIES)
-if(NOT REDIS_PVXS_IOC_HAS_HAG_REFRESH)
-  message(FATAL_ERROR "EPICS Base must provide asRefreshHag(). Build the pinned Base extension; see docs/access-control.md.")
-endif()
-
 # The proxy uses repository-owned extensions to the existing pinned PVXS.
 # Check the installed header and library together, rejecting mixed/unpatched
 # externally supplied PVXS_ROOT trees before compiling the runtime.

@@ -6,7 +6,7 @@
 #include "redis_pvxs_ioc/access_control.h"
 #include "RedisAdapter.hpp"
 #include "audit_trail.h"
-#include <asLib.h>
+#include <atomic>
 #include <cassert>
 #include <chrono>
 #include <condition_variable>
@@ -71,11 +71,17 @@ int main() {
 
   const auto policy = std::filesystem::temp_directory_path() /
       ("redis-pvxs-dispatch-denial-" + std::to_string(getpid()) + ".acf");
-  std::ofstream(policy) << "ASG(WRITE) { RULE(1, WRITE, TRAPWRITE) }\n";
+  std::ofstream(policy) << "HAG(writers) { node.example }\n"
+                           "ASG(WRITE) { RULE(1, READ) "
+                           "RULE(1, WRITE, TRAPWRITE) { HAG(writers) } }\n";
   AccessConfig accessConfig;
   accessConfig.enabled = true;
   accessConfig.file = policy.string();
-  auto access = std::make_shared<AccessController>(accessConfig);
+  std::atomic<bool> resolves{true};
+  auto access = std::make_shared<AccessController>(accessConfig, [&](const std::string& name) {
+    assert(name == "node.example");
+    return resolves ? "127.0.0.1" : "";
+  });
   std::string error;
   assert(access->start({"WRITE"}, error));
   access->addPV("TEST:secured", runtime->sharedPV(), {"WRITE", 0});
@@ -97,11 +103,14 @@ int main() {
   auto secondOp = put(20., second);
   eventually([&] { return queue->stats().queued == 1; });
 
-  // Revoke WRITE in Base. This fires the rights-change callback the controller
-  // sees during policy activation, which clears cached rights at once. The
-  // channel recompute/close that would cancel the queued write is deliberately
-  // not run yet, so the second write dispatches inside that window.
-  assert(asInitMem("ASG(WRITE) { RULE(1, READ) }\n", nullptr) == 0);
+  // Lose DNS on a real staged reload of the same operator ACF. Dispatch
+  // between activation (which clears rights) and the deferred channel close.
+  const auto fingerprint = access->status().policyFingerprint;
+  resolves = false;
+  auto prepared = access->prepareConfiguration(accessConfig, {"WRITE"});
+  assert(access->activateConfiguration(prepared, error));
+  assert(access->status().policyFingerprint == fingerprint);
+  assert(!access->activateConfiguration(prepared, error));
   assert(producer.addSingleDouble("ack", 10.).ok());
   first.wait();
   second.wait();
@@ -125,6 +134,21 @@ int main() {
   }
   const auto status = access->status();
   assert(status.operationsDenied == 1 && status.operationsFailed == 0 && status.operationsInFlight == 0);
+
+  access->finishConfiguration();
+  prepared.reset();
+  resolves = true;
+  const auto refresh = std::chrono::steady_clock::now() + 61s;
+  eventually([&] { access->pump(refresh); return access->status().hagChanges == 1; });
+  Completion restored;
+  auto restoredOp = put(30., restored);
+  eventually([&] { return producer.getValues<double>("command").size() == 2; });
+  assert(producer.addSingleDouble("ack", 30.).ok());
+  restored.wait();
+  assert(restored.error.empty());
+  const auto commands = producer.getValues<double>("command");
+  assert(commands.size() == 2 && commands.front().second == 10. && commands.back().second == 30.);
+  restoredOp->cancel();
 
   firstOp->cancel(); secondOp->cancel();
   runtime->deactivate("done");

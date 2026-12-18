@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Apply the project-owned extension to the existing pinned PVXS source tree.
+"""Apply the project-owned extension to official PVXS 1.5.4.
 
 Only files matching the recorded before/after hashes are accepted. Patch work
 is validated in a private scratch tree before any source files are replaced.
@@ -38,15 +38,23 @@ def main():
     source = args.source.resolve(strict=True)
     patches_dir = Path(__file__).resolve().parents[1] / 'patches/pvxs'
     manifest = json.loads((patches_dir / 'manifest.json').read_text())
-    if manifest.get('base_revision') != '749a8933b7982cb4dd9c16660a53f93bcdd3d67e':
-        raise RuntimeError('patch manifest does not describe the existing pinned PVXS revision')
+    if (manifest.get('base_url') != 'https://github.com/epics-base/pvxs.git'
+            or manifest.get('base_tag') != '1.5.4'
+            or manifest.get('base_revision') != '0512b148cd3537308eb83f87cdd2e8408eb48004'):
+        raise RuntimeError('patch manifest does not describe official PVXS 1.5.4')
+    # A Docker source overlay contains no Git metadata. In both cases check
+    # every patch input or output byte before modifying the source tree.
+    if (source / '.git').exists():
+        revision = run(['git', 'rev-parse', '--verify', 'HEAD'], source).strip()
+        if revision != manifest['base_revision']:
+            raise RuntimeError('PVXS checkout differs from pinned revision: ' + revision)
     if manifest.get('api_version') != 1:
         raise RuntimeError('unsupported project PVXS proxy API version')
     files = manifest['files']
-    patches = [patches_dir / manifest.get('patch', '0001-xrm-proxy-api.patch')]
-    if not files or len(patches) != 1:
-        raise RuntimeError('expected one integrated, nonempty PVXS patch')
-    if patches[0].resolve().parent != patches_dir.resolve() or sha(patches[0]) != manifest['patch_sha256']:
+    patch = patches_dir / manifest['patch']
+    if not files:
+        raise RuntimeError('expected a nonempty PVXS patch')
+    if patch.resolve().parent != patches_dir.resolve() or sha(patch) != manifest['patch_sha256']:
         raise RuntimeError('project PVXS patch checksum/path mismatch')
     for relative in files:
         path = Path(relative)
@@ -60,17 +68,15 @@ def main():
     states = {}
     for relative, record in files.items():
         actual = sha(source / relative)
-        before, after = record.get('before_sha256'), record['after_sha256']
+        before, after = record['before_sha256'], record['after_sha256']
         if actual == after:
             states[relative] = 'after'
         elif actual == before:
             states[relative] = 'before'
         else:
             raise RuntimeError('PVXS source differs from pinned/patched input: ' + relative)
-    if all(s == 'after' for s in states.values()):
-        print('PVXS project proxy extension already applied')
-        return
-    if args.check:
+    complete = all(s == 'after' for s in states.values())
+    if args.check and not complete:
         raise RuntimeError('PVXS source is not fully patched')
     with tempfile.TemporaryDirectory(prefix='pvxs-project-patch-') as temp:
         scratch = Path(temp).resolve()
@@ -81,24 +87,26 @@ def main():
                 target.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(original, target)
         touched = set()
-        for patch in patches:
-            for line in run(['git', 'apply', '--numstat', str(patch)], scratch).splitlines():
-                fields = line.split('\t')
-                if len(fields) != 3 or fields[2] not in files or '-' in fields[:2]:
-                    raise RuntimeError('patch has an unexpected/binary target')
-                touched.add(fields[2])
+        for line in run(['git', 'apply', '--numstat', str(patch)], scratch).splitlines():
+            fields = line.split('\t')
+            if len(fields) != 3 or fields[2] not in files or '-' in fields[:2]:
+                raise RuntimeError('patch has an unexpected/binary target')
+            touched.add(fields[2])
         if touched != set(files):
             raise RuntimeError('patch target list differs from the hash manifest')
         already = [p for p, state in states.items() if state == 'after']
         if already:
             include = ['--include=' + p for p in already]
-            run(['git', 'apply', '--reverse', '--check', *include, str(patches[0])], scratch)
-            run(['git', 'apply', '--reverse', *include, str(patches[0])], scratch)
+            run(['git', 'apply', '--reverse', '--check', *include, str(patch)], scratch)
+            run(['git', 'apply', '--reverse', *include, str(patch)], scratch)
         for relative, record in files.items():
-            if sha(scratch / relative) != record.get('before_sha256'):
+            if sha(scratch / relative) != record['before_sha256']:
                 raise RuntimeError('could not reconstruct pristine PVXS input: ' + relative)
-        run(['git', 'apply', '--check', str(patches[0])], scratch)
-        run(['git', 'apply', str(patches[0])], scratch)
+        if complete:
+            print('PVXS project proxy extension already applied')
+            return
+        run(['git', 'apply', '--check', str(patch)], scratch)
+        run(['git', 'apply', str(patch)], scratch)
         for relative, record in files.items():
             if sha(scratch / relative) != record['after_sha256']:
                 raise RuntimeError('patched output hash mismatch: ' + relative)

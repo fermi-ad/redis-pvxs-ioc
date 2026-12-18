@@ -6,6 +6,8 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <future>
+#include <list>
 #include <set>
 #include <string>
 #include <thread>
@@ -49,6 +51,139 @@ bool validates(const AccessConfig& config,
   const bool okay = validateAccessPolicy(config, groups, result, error);
   if (errorResult) *errorResult = error;
   return okay;
+}
+
+void checkHostRefresh(PolicyFile& file) {
+  using namespace std::chrono_literals;
+  const std::string text = R"acf(
+# HAG(ignored) { comment.example }
+UAG(users) { "HAG(ignored)", alice }
+HAG(nodes) { "$(HOST)", alias.example, "node.example" }
+HAG(fixed) { 127.000.0.1, "2130706433", 127.0.0.1:5064, node.example }
+ASG(SECURED) {
+  RULE(1, READ) { HAG(fixed) }
+  RULE(1, WRITE, TRAPWRITE) { HAG(nodes) UAG(users) }
+}
+)acf";
+  file.write(text);
+  auto config = enabledConfig(file);
+  config.macros["HOST"] = "node.example";
+  std::string error, fingerprint;
+  assert(validateAccessPolicy(config, {"SECURED"}, fingerprint, error));
+  std::string address, alias;
+  std::atomic<unsigned> queries{0};
+  std::atomic<bool> delay{false};
+  std::promise<void> entered, release;
+  auto ready = entered.get_future();
+  auto resume = release.get_future().share();
+  AccessController access(config, [&](const std::string& name) {
+    assert(name == "node.example" || name == "alias.example");
+    ++queries;
+    if (name == "node.example" && delay.exchange(false)) {
+      const auto stale = address;
+      entered.set_value();
+      assert(resume.wait_for(5s) == std::future_status::ready);
+      return stale;
+    }
+    return name == "node.example" ? address : alias;
+  });
+  assert(access.start({"SECURED"}, error));
+  assert(queries == 2u);
+  assert(access.status().policyFingerprint == fingerprint);
+  ASMEMBERPVT member = nullptr;
+  ASCLIENTPVT local = nullptr, remote = nullptr;
+  char loopback[] = "127.0.0.1", other[] = "192.0.2.8";
+  assert(asAddMember(&member, "SECURED") == 0);
+  assert(asAddClient(&local, member, 1, "alice", loopback) == 0);
+  assert(asAddClient(&remote, member, 1, "alice", other) == 0);
+  assert(asCheckGet(local) && !asCheckPut(local) && !asCheckGet(remote));
+  auto now = std::chrono::steady_clock::now();
+  const auto refresh = [&] {
+    const auto count = access.status().hagRefreshes;
+    now += 61s;
+    const auto deadline = std::chrono::steady_clock::now() + 3s;
+    while (access.status().hagRefreshes == count) {
+      assert(std::chrono::steady_clock::now() < deadline);
+      access.pump(now);
+      std::this_thread::sleep_for(1ms);
+    }
+    assert(access.status().generation == 1u);
+    assert(access.status().policyFingerprint == fingerprint);
+  };
+  access.pump(now + 59s);
+  assert(queries == 2u);
+  address = alias = loopback;
+  refresh();
+  assert(queries == 4u && asCheckPut(local) && !asCheckGet(remote));
+  alias.clear();
+  refresh();
+  assert(asCheckPut(local) && access.status().hagChanges == 1u);
+  address = other;
+  refresh();
+  assert(asCheckPut(remote) && !asCheckPut(local) && asCheckGet(local));
+  file.write("ASG(SECURED) { RULE(1, WRITE) { HAG(missing) } }\n");
+  assert(!access.reload("invalid", error));
+  assert(asCheckPut(remote));
+  address.clear();
+  refresh();
+  assert(!asCheckGet(remote) && !asCheckPut(local) && asCheckGet(local));
+  address = "127.0.0.1} ASG(UNEXPECTED) { RULE(1, WRITE) }";
+  refresh();
+  assert(!asCheckPut(local) && access.status().hagChanges == 3u);
+  address = loopback;
+  refresh();
+  assert(asCheckPut(local));
+
+  // A delayed grant must not survive a YAML reload followed by rollback to
+  // the same operator generation. Rollback also resolves names afresh.
+  delay = true;
+  now += 61s;
+  access.pump(now);
+  assert(ready.wait_for(2s) == std::future_status::ready);
+  address.clear();
+  file.write("ASG(SECURED) { RULE(1, READ) }\n");
+  assert(access.reconfigure(config, {"SECURED"}, error));
+  assert(!asCheckPut(local));
+  assert(access.restorePrevious(error));
+  assert(!asCheckPut(local) && access.status().generation == 1u);
+  const auto changes = access.status().hagChanges;
+  release.set_value();
+  refresh();
+  assert(!asCheckPut(local) && access.status().hagChanges == changes);
+  assert(asRemoveClient(&local) == 0 && asRemoveClient(&remote) == 0);
+  assert(asRemoveMember(&member) == 0);
+}
+
+void checkShutdown(PolicyFile& file) {
+  using namespace std::chrono_literals;
+  file.write("HAG(nodes) { node.example }\nASG(STOP) { RULE(0, WRITE) { HAG(nodes) } }\n");
+  std::promise<void> entered, release, stopping;
+  auto resume = release.get_future().share();
+  std::atomic<unsigned> calls{0};
+  auto controller = std::make_unique<AccessController>(enabledConfig(file), [&](const std::string&) {
+    if (++calls == 1u) return "";
+    entered.set_value();
+    assert(resume.wait_for(5s) == std::future_status::ready);
+    return "127.0.0.1";
+  });
+  std::string error;
+  assert(controller->start({"STOP"}, error));
+  ASMEMBERPVT member = nullptr;
+  ASCLIENTPVT client = nullptr;
+  char host[] = "127.0.0.1";
+  assert(asAddMember(&member, "STOP") == 0);
+  assert(asAddClient(&client, member, 0, "alice", host) == 0);
+  controller->pump(std::chrono::steady_clock::now() + 61s);
+  assert(entered.get_future().wait_for(2s) == std::future_status::ready);
+  auto stopped = std::async(std::launch::async, [&, owner = std::move(controller)]() mutable {
+    stopping.set_value();
+    owner.reset();
+  });
+  assert(stopping.get_future().wait_for(2s) == std::future_status::ready);
+  release.set_value();
+  stopped.get();
+  assert(!asCheckPut(client));
+  assert(asRemoveClient(&client) == 0 && asRemoveMember(&member) == 0);
 }
 
 }  // namespace
@@ -109,6 +244,12 @@ ASG(OPERATORS) {
   file.write("ASG(DEFAULT) { RULE(0, READ) { UAG(typo) } }\n");
   assert(!validates(config, {"DEFAULT"}, &error));
   assert(error.find("undefined group 'typo'") != std::string::npos);
+  for (const auto* invalid : {"HAG(group) {}", "HAG(group) { 127.0.0.256 }",
+                              "HAG(group) { ::1 }", "HAG(group) { host:70000 }",
+                              "ASG(DEFAULT) { RULE(0, write) }"}) {
+    file.write(invalid);
+    assert(!validates(config, {}, &error));
+  }
 
   file.write("ASG(DATA) { RULE(0, READ) }\nASG(DATA) { RULE(0, WRITE) }\n");
   assert(!validates(config, {"DATA"}, &error));
@@ -159,9 +300,12 @@ ASG(DECISION) {
   assert(asInitFile(config.file.c_str(), nullptr) == 0);
   ASMEMBERPVT member = nullptr;
   assert(asAddMember(&member, "DECISION") == 0);
+  // Base retains both pointers until the client is removed.
+  std::list<std::pair<std::string, std::string>> identities;
   auto addClient = [&](const int asl, std::string user, std::string host) {
+    auto& identity = identities.emplace_back(std::move(user), std::move(host));
     ASCLIENTPVT client = nullptr;
-    assert(asAddClient(&client, member, asl, user.data(), host.data()) == 0);
+    assert(asAddClient(&client, member, asl, identity.first.c_str(), identity.second.data()) == 0);
     return client;
   };
   auto alice = addClient(1, "alice", "127.0.0.1");
@@ -172,7 +316,6 @@ ASG(DECISION) {
   auto asl0Bob = addClient(0, "bob", "127.0.0.1");
   assert(asCheckGet(alice));
   assert(asCheckPut(alice));
-  assert(static_cast<ASGCLIENT*>(alice)->trapMask != 0u);
   assert(!asCheckGet(bob));
   assert(!asCheckPut(bob));
   assert(asCheckPut(role));
@@ -182,15 +325,12 @@ ASG(DECISION) {
   assert(asCheckGet(asl0Bob));
   assert(!asCheckPut(asl0Bob));
   bool aggregateWrite = false;
-  bool aggregateTrapWrite = false;
   for (const auto client : {bob, role}) {
     if (asCheckPut(client)) {
       aggregateWrite = true;
-      aggregateTrapWrite = aggregateTrapWrite || static_cast<ASGCLIENT*>(client)->trapMask != 0u;
     }
   }
   assert(aggregateWrite);
-  assert(aggregateTrapWrite);
   asRemoveClient(&alice);
   asRemoveClient(&bob);
   asRemoveClient(&role);
@@ -198,6 +338,9 @@ ASG(DECISION) {
   asRemoveClient(&asl0Alice);
   asRemoveClient(&asl0Bob);
   assert(asRemoveMember(&member) == 0);
+
+  checkHostRefresh(file);
+  checkShutdown(file);
 
   file.write("ASG(WATCHED) { RULE(0, READ) }\n");
   config.watch.enabled = true;

@@ -1,40 +1,42 @@
 {
-  "base_revision": "749a8933b7982cb4dd9c16660a53f93bcdd3d67e",
+  "base_url": "https://github.com/epics-base/pvxs.git",
+  "base_tag": "1.5.4",
+  "base_revision": "0512b148cd3537308eb83f87cdd2e8408eb48004",
   "api_version": 1,
   "patch": "0001-xrm-proxy-api.patch",
-  "patch_sha256": "5448dcf59a1930e4a3ef2efc85dc6057e86c238499004d18b9328a11a84e9395",
+  "patch_sha256": "11141a77caa81ff9ede5ab7756ed1d13e4bedbc0d1049b73e6493d6df972fada",
   "files": {
     "src/Makefile": {
-      "before_sha256": "a7178dde5cbeba91bfeceff10b1911b168a3e44d0729333218cf2e3e976f681c",
-      "after_sha256": "3617e513e95bcb59d5a3edbe2097bde00cfbfe57e8a1a92fc07b9a93f91e600a"
+      "before_sha256": "218e0d03a47769de4cd89d10d219bf5c3ec69ba7a03e021398b6f6aaa4f5398c",
+      "after_sha256": "dbc44cfd0b75e0c9d594ac973c36b72be69468f04d2b3db40b1cbaeda0a0580a"
     },
     "src/client.cpp": {
-      "before_sha256": "72f3c466b7162ae1ad237882b7612160e00408e1c322bc225cec0aa3a7c36e88",
-      "after_sha256": "c081b09741e4bbbe6432fac5f1ce10c02575dccffeca27c593cad63035c72272"
+      "before_sha256": "306d857465daff24147e5225e3dcd233d58691f7c7096ce53382ab0fa5abadfc",
+      "after_sha256": "78dc45c1a545c1162f6e9a1b40fd3ef3c787b9b0d6fed649327d4cbee6125080"
     },
     "src/clientget.cpp": {
-      "before_sha256": "4cf119456a9e8bd9cff798ca6f83858daeee548b15653ef2754d0525c3682203",
-      "after_sha256": "be621ce5c5b0ca84e92df21c14754e94585d47ea7c6b7a4f94937f787851e8c6"
+      "before_sha256": "9d523fb83c612e57ab5f8d62063988ec60802e81c4f217e2aa7d1d7311fa964b",
+      "after_sha256": "5258524769e99525e087c6e1c6ccd6edc97d360d3db5a91a335301444e9e9333"
     },
     "src/clientimpl.h": {
-      "before_sha256": "eb031d178ab4ab44d254cde0a1de6f234fb38ba487d37cd9f6b9efffe92f34eb",
-      "after_sha256": "3b9dbc496fcb4698f8776001a676e2d919a8384185abcc3d0e7c4795d1b67fe4"
+      "before_sha256": "712dce835261b965df391866fd221f331e6c1e66469e1d2d4221ab5590ec58dc",
+      "after_sha256": "023c363d65adc5f02e927889027dfffe05d7b2bc20a63d9a18f0749026411831"
     },
     "src/clientintrospect.cpp": {
-      "before_sha256": "cf33ff333fc3c31f41c8d39fc077ac36876e5d5c2ae924de0c125e237d9157a9",
-      "after_sha256": "853a9fb31eaf8a783b9ef3273e2fc61234ad45d8e6bd4bc3467bca8a78ff2c1e"
+      "before_sha256": "4c3d0d78f4ea7bb57a797893385fd4765352f8e5d0e9910316b6aaf0d8331856",
+      "after_sha256": "6ecfa0806ac1ebcfe96a383bc4d908bb209b4ecd1af1ae7457582c7c635ac151"
     },
     "src/clientmon.cpp": {
-      "before_sha256": "25c4f1b6162bbce7398e566eba53cf505559442663f58823f781a30a23be79d1",
-      "after_sha256": "cf144ca253a55d6c33fa762945c538bb98d6c187f7b692c03e831c6922350b12"
+      "before_sha256": "1d66fe41331d5d74f025bbe89fdc85086e03e5affb1777050e58b007a2362cf8",
+      "after_sha256": "c8b93787add5f8af8393641d87e603fd037f8ad22a4701eb4132778491d4a836"
     },
     "src/clientproxy.cpp": {
       "before_sha256": null,
-      "after_sha256": "497c635b83fd73ee0d06d9d3d6e4ea487afd36107a6b0239445618db6b9d6811"
+      "after_sha256": "a08c0db4f769ecbe52fcb1b835abfbdf1e8ad7833459672afb7c8c5b0e37a864"
     },
     "src/conn.cpp": {
-      "before_sha256": "988d1c0fc3afb5eabad2d2c635ed31a2452543f262be4d8fb2c99a8857ed0e88",
-      "after_sha256": "00a4acd67df6a9230c43042a07e0b933cb96211960acbf6588c409bc8c6707f5"
+      "before_sha256": "02c6dca71894d3f9b93a338e6a76e2c897c9e8803ee784f34786d320332e5766",
+      "after_sha256": "18714e27bf56313b4addb9e84d3ffe78f508e4f23a96175806604c80847837ec"
     },
     "src/conn.h": {
       "before_sha256": "e0a8c0844bb2a9224a10dd2e9d87439f21aeb0ebc0c7d009f3feefd89a4482c3",
@@ -49,8 +51,8 @@
       "after_sha256": "1ef0b8a88ea2c8e5b1eac3a7a7d5dc1acb915bdfe04d45bb0ba8a5bfd1c2c493"
     },
     "src/pvxs/source.h": {
-      "before_sha256": "8b75a8d78158a6b3e2c57f124875f9f7a100bca160cc881c2686c2c778a87138",
-      "after_sha256": "dfa7d668d05a76f58ed894d332e4d57bb94fd436837ab08f820f240712523bbb"
+      "before_sha256": "5f7e5a6d20f8cb172339abc7b461e30390e05f5f93de574bf504f92aa706bd50",
+      "after_sha256": "42f73a433e0ad043dd281983f46363199fceb8f27b1fd49512186c7e6218b444"
     },
     "src/pvxs/srvcommon.h": {
       "before_sha256": "8c43423d23967b7ed3cdf1d62c8f3c910eaf4be8a2168a94420599e477667b38",
@@ -65,36 +67,36 @@
       "after_sha256": "f417989dd5c4e4d0d242fed215e9061137edd85b8bde0334ed0f848d5d538da3"
     },
     "src/serverchan.cpp": {
-      "before_sha256": "dfe4a2eed8d8159e6b03d0d391f03e67db0840a7382190cfcaa61992a759a2c2",
-      "after_sha256": "61b54f6ac155a01cea28210fd69e6da01a90cf1ce494a540067166306a152a49"
+      "before_sha256": "369eb6f962b71d6fc8d94fb25a8196e64a2900a0fa82a95c46cf2c52759e5fa5",
+      "after_sha256": "e9801a0b58120b1352f2ab7fc0e02a096f7c1d3a27dd5b1538aca7128acf23a7"
     },
     "src/serverconn.cpp": {
-      "before_sha256": "403ae91ead25df021cdb65862dcb3eb723260fcf010bc0cbd307d794c81f05cd",
-      "after_sha256": "e91487b8c087a4dc47cd8e83ea06ca2e7c7a7a1855870f10c33130d46b47ee9b"
+      "before_sha256": "4ea66849f8337e8ce793125657c524480f8281df30c7da6ab67ec9dc7d0fdea0",
+      "after_sha256": "6cbb63295ae1159e0fa4cb43fcb172fff7f2e8269d66d1d5868baebde289827e"
     },
     "src/serverconn.h": {
       "before_sha256": "9f0f0f3e1ab2879ac7059f342f36d8ccce73fd06f0b69ad9954cc3a66cc4e6db",
       "after_sha256": "2234b8daeb80dadebc404fbb28be16ce485cba92d6109d60df53862d5dcda826"
     },
     "src/serverget.cpp": {
-      "before_sha256": "0ab2e6b2a934d8b455003bb18e45e0d58867c9675bd612c7dfef16544c76e61a",
-      "after_sha256": "fd5ba18de481b17b6b9757d8500891a22c79aa65d2768f8695b5e925e4bf6442"
+      "before_sha256": "2846552a37a003c52f6afb8f182fd2643ac509edc4fdeee2bf769e12c5145d13",
+      "after_sha256": "128b8a35bf2e88b0622161ff699ddc827e5f61a673417439beb24d1261f749c7"
     },
     "src/serverintrospect.cpp": {
-      "before_sha256": "39d49f405f3b36b6f9b9cede71f5b18c53b90f4dc335668b546a3cd67145419b",
-      "after_sha256": "70d097908098a824eff3e24b2015c68f9c09fc69a245adf49931744f6f11a571"
+      "before_sha256": "8b666cd933c65a7836397a81cb7d3e56946c288f65ec8e11732b476126c33f00",
+      "after_sha256": "66ab3846b96d4a9f45f3ac7cf09eff5c0fd0503566c40e731f93621cd2a12e2c"
     },
     "src/servermon.cpp": {
-      "before_sha256": "cffbd1a2a5e53b2ee5e1b7e4fa9c4a40e8d11dabb4e58c29f252af5ad789059c",
-      "after_sha256": "c34027e106d2cea49b6b23aa0a540795bed27f60bc7befacab158b9a0845efb0"
+      "before_sha256": "59edf391cb883269a8564c9ffc8a952e7ca4f2172f5124fb4ca206917654e96c",
+      "after_sha256": "dd0befab76f9112f2856eb978633bc18ce15b13714736eccf4628316baefce87"
     },
     "src/serverproxy.cpp": {
       "before_sha256": null,
-      "after_sha256": "c17ff05217ba240870aa48581a2fa0c72542706452d7703c7f32d66b0996931b"
+      "after_sha256": "413e8e3ad0bfcff209a2936b5ac60e29057070a0daf7476dbc5b017eff5732f9"
     },
     "test/Makefile": {
-      "before_sha256": "4d579ad5dccc8097da73d2a7b2b7b3409cc3029e15ce6ebd79360c352319c7ea",
-      "after_sha256": "8a94b14902603d745036d6b21fe66ba7b9f98ec1b9f0e90e9780141dbf85cbc8"
+      "before_sha256": "f440e9c3f9bc26590dfb804e3fe48d8ccf5e73143bd694a12085377aa3aab888",
+      "after_sha256": "d98d1793a2c9df88f5bf796afdee40e75f3e44094c255032cd1e6bd6b5a6e2fc"
     },
     "test/proxy/Makefile": {
       "before_sha256": null,
@@ -102,7 +104,7 @@
     },
     "test/testproxyclient.cpp": {
       "before_sha256": null,
-      "after_sha256": "a415892d749a33e2254f5f67b1f44e7a89a9e9fa539d0895e84121029606054e"
+      "after_sha256": "f091cf84013e483bbf498b7ac60b7713cf009ecfce5dff2acfeee646182171c6"
     },
     "test/testproxyserver.cpp": {
       "before_sha256": null,

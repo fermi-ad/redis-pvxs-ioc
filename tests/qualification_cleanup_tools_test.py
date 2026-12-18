@@ -188,6 +188,8 @@ class PlannedCleanupTests(unittest.TestCase):
                 self.assertNotEqual(event[event.index("--user") + 1].split(":")[0], "0")
             else:
                 self.assertGreaterEqual(int(event[-1]), 1680 * 60)
+        removes = [event for event in self.daemon.events if event[:2] == ("docker", "rm")]
+        self.assertEqual(["--volumes" in event for event in removes], [False, True, False, True])
         self.scope.images.clear()
         self.scope.close()
         self.assertEqual(self.daemon.containers, {})

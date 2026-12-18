@@ -324,7 +324,7 @@ class Scope:
             "--maxmemory-policy", "noeviction", "--protected-mode", "no"], memory="128m", cpus="0.5")
         info = self.own(redis)
         contract.require("/data" in info["HostConfig"]["Tmpfs"] and not any(
-            mount["Type"] == "volume" for mount in info["Mounts"]), "unexpected persistent Redis volume")
+            mount["Type"] == "volume" for mount in (info["Mounts"] or [])), "unexpected persistent Redis volume")
         self.exec("redis", "/bin/sh", "-ec", 'test "$(id -u)" -ne 0 && test "$PWD" = /data && test -w /data')
         self.create("tools", tools, [str(HELPER_SECONDS)], mounts=[(self.folder, "/evidence", False)], memory="2g", cpus="2")
         deadline = time.monotonic() + 20
@@ -396,7 +396,10 @@ class Scope:
     def remove(self, role):
         container = self.containers[role]
         self.own(container)
-        command("docker", "rm", "--force", container)
+        # A failed Redis create can leave an anonymous volume before we
+        # inspect its tmpfs. Limit volume cleanup to our private Redis ID.
+        extra = ["--volumes"] if role == "redis" else []
+        command("docker", "rm", "--force", *extra, container)
         del self.containers[role]
         self.planned["containers"].pop(role, None)
         self.persist()

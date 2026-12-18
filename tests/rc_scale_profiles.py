@@ -76,8 +76,16 @@ def write_config(path, config, revision="base"):
     return path
 
 
+def fixture_timeout(seconds):
+    # Sanitized native jobs instrument the parser and scan large catalogs at exit.
+    # These are process timeouts, independent of the release timing checks.
+    return seconds * 2 if os.environ.get("ASAN_OPTIONS") or os.environ.get("UBSAN_OPTIONS") else seconds
+
+
 def invoke(ioc, *args, valid=True):
-    result = subprocess.run([ioc, *args, "--json"], capture_output=True, text=True, timeout=60)
+    started = time.monotonic()
+    result = subprocess.run([ioc, *args, "--json"], capture_output=True, text=True, timeout=fixture_timeout(60))
+    print(f"  {args[0]} {' '.join(path.name for path in args[1:])} in {time.monotonic() - started:.3f}s", flush=True)
     if result.returncode != (0 if valid else 1):
         raise AssertionError(f"{args}: exit {result.returncode}\n{result.stdout[-1000:]}\n{result.stderr[-1000:]}")
     return json.loads(result.stdout)
@@ -112,6 +120,7 @@ def check_diff(report, **expected):
 
 def offline(ioc, kind, folder):
     started = time.monotonic()
+    print(f"Checking {kind} configuration", flush=True)
     paths = {}
     for mode in MODES:
         config = profile(kind, mode)
@@ -221,14 +230,15 @@ def running(ioc, config, redis, mode):
                         raise RuntimeError(f"{instance} exited during startup")
                     return receiver.connect()
 
-                records, identity = receiver.catalog(eventually(connect, "catalog connection", timeout=30))
+                connection = eventually(connect, "catalog connection", timeout=fixture_timeout(30))
+                records, identity = receiver.catalog(connection)
                 if identity["IOCNAME"] != instance or identity["CONFIG_GENERATION"] != "1":
                     raise AssertionError(f"unexpected {instance} identity or generation")
                 check_catalog(config, records)
                 channels = ["__keyspace@0__:" + stream_key(config, pv) for pv in config["pvs"]]
                 wanted = [int(mode == "keyspace")] * len(channels)
                 eventually(lambda: redis.command("PUBSUB", "NUMSUB", *channels)[1::2] == wanted,
-                           f"{instance} {mode} subscription counts")
+                           f"{instance} {mode} subscription counts", timeout=fixture_timeout(10))
                 print(f"{instance} {mode}: {len(config['pvs'])} Redis PVs, {len(config['redis_backends'])} backends, "
                       f"{len(gateways(config))} gateway PVs, catalog and subscriptions in "
                       f"{time.monotonic() - started:.3f}s", flush=True)
@@ -242,7 +252,7 @@ def running(ioc, config, redis, mode):
                 if process.poll() is None:
                     process.terminate()
                     try:
-                        process.wait(timeout=20)
+                        process.wait(timeout=fixture_timeout(20))
                     except subprocess.TimeoutExpired:
                         process.kill()
                         process.wait(timeout=5)
@@ -295,14 +305,14 @@ def get_values(pvxget, env, expected, batch=32):
         group = {key: expected[key] for key in keys[offset:offset + batch]}
 
         def read():
-            output = subprocess.run([pvxget, "-w", "3", "-#", str(XRM_SAMPLES), *group], env=env,
-                                    capture_output=True, text=True, timeout=6)
+            command = [pvxget, "-w", str(fixture_timeout(3)), "-#", str(XRM_SAMPLES), *group]
+            output = subprocess.run(command, env=env, capture_output=True, text=True, timeout=fixture_timeout(6))
             if output.returncode:
                 raise AssertionError(output.stderr[-500:])
             check_values(output.stdout, group)
             return True
 
-        eventually(read, "PVA sample", timeout=12)
+        eventually(read, "PVA sample", timeout=fixture_timeout(12))
 
 
 def runtime(args, redis, port, mode):

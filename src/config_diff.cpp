@@ -52,6 +52,20 @@ ConfigDiff diffConfigs(const AppConfig& before, const AppConfig& after) {
   if (!sameDiscoveryConfig(before.discovery, after.discovery)) diff.restartRequired.push_back("discovery");
   if (!sameAccessConfig(before.access, after.access)) diff.accessChanged.push_back("policy/defaults/watcher");
 
+  std::set<std::string> backends;
+  for (const auto& entry : before.redisBackends) backends.insert(entry.first);
+  for (const auto& entry : after.redisBackends) backends.insert(entry.first);
+  for (const auto& name : backends) {
+    const auto a = before.redisBackends.find(name), b = after.redisBackends.find(name);
+    if (a == before.redisBackends.end() || b == after.redisBackends.end() || !sameRedisConfig(a->second, b->second))
+      diff.backendsChanged.push_back(name); // Never include credentials or changed values.
+  }
+  // The backend set above yields a sorted list. Classify each common PV
+  // once, even when a single reader-mode change replaces a large catalog.
+  const auto backendChanged = [&](const std::string& name) {
+    return std::binary_search(diff.backendsChanged.begin(), diff.backendsChanged.end(), name);
+  };
+
   std::map<std::string, const PVConfig*> oldPVs, newPVs;
   for (const auto& pv : before.pvs) oldPVs.emplace(fullPVName(before.server, pv), &pv);
   for (const auto& pv : after.pvs) newPVs.emplace(fullPVName(after.server, pv), &pv);
@@ -61,7 +75,9 @@ ConfigDiff diffConfigs(const AppConfig& before, const AppConfig& after) {
     const auto& a = *item.second;
     const auto& b = *next->second;
     if (aliasSet(a) != aliasSet(b)) diff.aliasesChanged.push_back(item.first);
-    if (!sameReaderTopology(a, b)) diff.replaced.push_back(item.first);
+    if (!sameReaderTopology(a, b) || backendChanged(b.read.backend) ||
+        (b.write && backendChanged(b.write->backend)) || (b.confirm && backendChanged(b.confirm->backend)))
+      diff.replaced.push_back(item.first);
     else if (!sameMetadata(a.metadata, b.metadata) || !sameAlarms(a.alarms, b.alarms)
              || !sameTransform(a.transform, b.transform) || a.initialValue != b.initialValue
              || a.maxFrameGap != b.maxFrameGap || a.sourceHealth.required != b.sourceHealth.required
@@ -112,25 +128,6 @@ ConfigDiff diffConfigs(const AppConfig& before, const AppConfig& after) {
   std::sort(diff.added.begin(), diff.added.end());
   std::sort(diff.removed.begin(), diff.removed.end());
 
-  std::set<std::string> backends;
-  for (const auto& entry : before.redisBackends) backends.insert(entry.first);
-  for (const auto& entry : after.redisBackends) backends.insert(entry.first);
-  for (const auto& name : backends) {
-    const auto a = before.redisBackends.find(name), b = after.redisBackends.find(name);
-    if (a == before.redisBackends.end() || b == after.redisBackends.end() || !sameRedisConfig(a->second, b->second))
-      diff.backendsChanged.push_back(name); // Never include credentials or changed values.
-  }
-  for (const auto& item : newPVs) {
-    if (!oldPVs.count(item.first)) continue;
-    const auto& pv = *item.second;
-    const auto changed = [&](const std::string& name) {
-      return std::find(diff.backendsChanged.begin(), diff.backendsChanged.end(), name) != diff.backendsChanged.end();
-    };
-    if (changed(pv.read.backend) || (pv.write && changed(pv.write->backend)) || (pv.confirm && changed(pv.confirm->backend))) {
-      if (std::find(diff.replaced.begin(), diff.replaced.end(), item.first) == diff.replaced.end()) diff.replaced.push_back(item.first);
-      diff.metadataChanged.erase(std::remove(diff.metadataChanged.begin(), diff.metadataChanged.end(), item.first), diff.metadataChanged.end());
-    }
-  }
   std::sort(diff.replaced.begin(), diff.replaced.end());
   bool rpcEqual = before.rpcServices.size() == after.rpcServices.size();
   if (rpcEqual) for (size_t i = 0; i < before.rpcServices.size(); ++i)

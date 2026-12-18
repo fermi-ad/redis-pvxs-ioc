@@ -798,6 +798,17 @@ pvs:
   const auto implicitLegacy = loadConfigString(timeBase);
   const auto legacyTimeDiff = diffConfigs(implicitLegacy, explicitLegacy);
   assert(legacyTimeDiff.replaced.empty() && legacyTimeDiff.metadataChanged.empty() && legacyTimeDiff.restartRequired.empty());
+  // A backend replacement supersedes a metadata change. A simultaneous
+  // route change must not produce two replacements for the same PV.
+  for (const bool changeRoute : {false, true}) {
+    auto changed = implicitLegacy;
+    changed.redisBackends.at("default").readerMode = RedisReaderMode::Keyspace;
+    changed.pvs[0].metadata.description = "changed";
+    if (changeRoute) changed.pvs[0].read.key = "changed-key";
+    const auto combined = diffConfigs(implicitLegacy, changed);
+    assert(combined.replaced == std::vector<std::string>{"wave"});
+    assert(combined.metadataChanged.empty());
+  }
   assert(sameReaderTopology(implicitLegacy.pvs[0], explicitLegacy.pvs[0]));
   const auto unixConfig = loadConfigString(timingConfig(unixTiming));
   assert(unixConfig.pvs[0].sourceTime.mode == SourceTimeMode::UnixNanosecondsV1);

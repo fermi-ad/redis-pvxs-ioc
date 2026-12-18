@@ -21,6 +21,83 @@ are rejected. Validation permits up to 64 nesting levels and one million node
 visits, including alias expansion. Old prototype `PVList`/`PVBase`/`RedisBase`
 inputs remain unsupported.
 
+## Schema compatibility
+
+The YAML schema uses one integer. The IOC version in [VERSION](../VERSION)
+uses SemVer. A product release can add features without changing the schema.
+Only schema 1 is supported. There is no schema minor version or option to
+ignore unknown fields. The gateway manifest has its own required version.
+
+The [1.0 support contract](maintenance.md) retains compatible unversioned
+v0.8 input and documented aliases throughout the 1.x series. These include
+`backend: redis` with the single `redis` mapping, the type names `boolean`,
+`float` and `double`, and `metadata.control.min_step`. No removal is scheduled.
+Before a future major release removes a form, announce the deprecation in a
+stable release, document the replacement and earliest removal version, and
+test migration and rollback. Keep both forms available during migration.
+
+| Change | Compatibility rule |
+| --- | --- |
+| Add an optional setting such as `reader_mode` | Keep the old behavior when omitted. Older readers reject fields they do not recognize. Upgrade the reader before a generator emits new fields. |
+| Require a version on existing unversioned files, remove an alias, reinterpret a key or change a default such as `blocking` | Breaking change. Introduce a new integer schema and a migration procedure. Preserve schema 1 semantics while supported. |
+| Change a configured PV name, type, shape, unit or command route | The YAML can still be valid. Check client and producer compatibility separately. |
+
+### Migrate an unversioned file
+
+Save this example as `old.yaml`. It serves `LAB:position` and the exact alias
+`LEGACY:position` from `{scanner}:position`.
+
+```yaml
+server: {instance: scanner, namespace: LAB}
+redis: {base_key: scanner, host: 127.0.0.1, port: 6379}
+pvs:
+  - name: position
+    aliases: ["LEGACY:position"]
+    type: double
+    shape: scalar
+    read: {backend: redis, key: position}
+    metadata: {units: mm, control: {min_step: 0.1}}
+```
+
+Save the equivalent definition as `new.yaml`. The single backend resolves
+automatically. If both `min_step` forms were present, copy the value from
+`metadata.control.min_step` because it takes precedence.
+
+```yaml
+schema_version: 1
+server: {instance: scanner, namespace: LAB}
+redis: {base_key: scanner, host: 127.0.0.1, port: 6379}
+pvs:
+  - name: position
+    aliases: ["LEGACY:position"]
+    type: float64
+    shape: scalar
+    read: {key: position}
+    metadata: {units: mm, min_step: 0.1}
+```
+
+```sh
+redis-pvxs-ioc --check-config old.yaml --json
+redis-pvxs-ioc --check-config new.yaml --json
+redis-pvxs-ioc --diff-config old.yaml new.yaml --json
+```
+
+Expect `schema_version: 1` in both results. Only the first reports
+`legacy_input: true`. All difference lists must be empty and all change flags
+false. A successful diff can contain changes. Inspect the result.
+
+In a copy of `new.yaml`, replace `schema_version: 1` with `schema_version: 2`.
+Expect exit status 1 and `"valid":false`. An unknown field such as
+`redis.reader_policy` or a second `redis.port` also fails validation.
+On reload, these errors leave the active generation unchanged.
+
+See the [CLI regressions](../tests/config_cli_tests.py) and
+[parser tests](../tests/config_tests.cpp). The
+[schema policy](https://github.com/fermi-ad/redis-pvxs-ioc/issues/2) also
+applies to generated YAML. A future
+[Redis definition source](https://github.com/fermi-ad/redis-pvxs-ioc/issues/15)
+would need the same validation and migration rules. This build reads YAML.
+
 ## Top-level structure
 
 ```yaml
@@ -415,11 +492,9 @@ endpoints or access policy change, including when discovery is disabled.
 checked after reflection during startup or reload. Installed diagnostics must
 match the same reserved name set.
 
-Adding, renaming, or removing aliases during a successful reload retains the
-logical runtime and all Redis routes. Because the PVXS static registry closes a
-shared PV when a registered name is removed, clients attached to any name for
-that logical PV may briefly reconnect while the same `SharedPV` is reopened and
-its desired name set is registered.
+An alias-only reload retains the canonical runtime and all Redis routes.
+Removed aliases disconnect. Canonical and unchanged alias monitors stay
+attached. A change to access rights can also close a channel.
 
 Optional route fields:
 
@@ -439,7 +514,10 @@ value written to Redis at a stream position newer than the snapshot taken
 before dispatch. Observations from a separate read route do not confirm a put;
 confirmation observations do not change displayed readback. This establishes
 observed readback, not causal acknowledgement by the command consumer. Repeated
-commands each require a new matching observation. The wait is bounded by
+commands each require a new matching observation. For a floating-point
+scalar or array, NaN, either infinity or a nonfinite transform result
+cannot satisfy a confirmation. A nonfinite put or an inverse transform
+that overflows is rejected before dispatch. The wait is bounded by
 `timeout_ms`, and reload deactivation fences puts from an older generation.
 The supported confirmation wait is 1–300000 ms; zero and negative waits are
 rejected. Control limits remain advisory metadata by default.
@@ -647,8 +725,8 @@ operational namespace.
 
 ## Complete examples
 
-- [`../demo/config.yaml`](../demo/config.yaml): single Redis backend, metadata,
-  write confirmation, alarms, transforms, arrays, and RPC forwarding.
+- [`../demo/config.yaml`](../demo/config.yaml) uses one Redis backend with
+  metadata, write confirmation, alarms, transforms and arrays.
 - [`../demo/config.multi.yaml`](../demo/config.multi.yaml): multiple named Redis
   backends and explicit route selection.
 - [`../demo/config.rpc.yaml`](../demo/config.rpc.yaml): reflection-based RPC-only

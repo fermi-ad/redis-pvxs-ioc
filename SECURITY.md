@@ -6,6 +6,17 @@ Security fixes are applied to the latest stable release. Older releases may
 be assessed when an affected deployment cannot upgrade immediately, but they do
 not receive routine fixes.
 
+An RC does not replace the stable release for security maintenance. Report
+suspected defects in an RC through the same private channel. If a report
+affects a candidate, hold promotion until the impact is assessed.
+
+For an affected dependency, identify the image digest, software bill of
+materials, pinned source revision and any project patch. Apply the fix in
+a reviewed build. Repeat validation, qualification and
+[rollback checks](docs/operations.md#upgrade-and-rollback) before release.
+Do not update packages inside a running IOC. See the
+[support and maintenance contract](docs/maintenance.md).
+
 ## Reporting a vulnerability
 
 Use GitHub's private vulnerability reporting through

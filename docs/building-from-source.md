@@ -1,13 +1,14 @@
 # Building from Source
 
-The release image is the shortest production path. A native source build is
-useful for development, debugging, and installations that already maintain
-EPICS Base and PVXS. Linux and macOS are supported.
+Use the published stable image for deployment. Build from source for
+development and debugging. Linux amd64 is the required release platform.
+Linux arm64 CI is informational. The macOS notes below are for developers.
+See the [support matrix](maintenance.md#support-matrix).
 
 ## Clone the complete source tree
 
-The project pins its build dependencies as Git submodules. Clone recursively;
-all configured remotes are public HTTPS URLs.
+The project pins its build dependencies as Git submodules. Use a recursive
+clone from the public HTTPS remotes.
 
 ```sh
 git clone --recurse-submodules \
@@ -15,43 +16,33 @@ git clone --recurse-submodules \
 cd redis-pvxs-ioc
 ```
 
-For an existing checkout:
+For an existing checkout, save any local submodule edits first.
 
 ```sh
 git submodule sync --recursive
 git submodule update --init --recursive
+git submodule status --recursive
 ```
+
+Check the [dependency revisions](submodule-remotes.md) before building.
+Use a clean, separate checkout for release inventory. Applying the patch
+for native development modifies the PVXS working tree.
 
 ## Prerequisites
 
-Required tools and libraries are:
+Install the following tools and libraries for the full build.
 
-- CMake 3.20 or newer and a C++17 compiler;
-- GNU Make, Perl, Git, and pkg-config;
-- libcurl and readline development files;
-- gRPC C++ and Protocol Buffers development libraries;
-- `protoc` and the gRPC C++ code-generation plugin.
+- CMake 3.20 or newer and a C++17 compiler
+- GNU Make, Perl, Python 3, Git and pkg-config
+- libcurl and readline development files
+- gRPC C++ and Protocol Buffers development libraries
+- `protoc` and the gRPC C++ code-generation plugin
 
-The default test build also requires Python 3 and `redis-server`. CTest starts
+The default test build also requires `redis-server`. CTest starts
 an isolated loopback Redis fixture and removes it when the runtime test exits.
 Use `-DREDIS_PVXS_IOC_BUILD_TESTS=OFF` only for builds that will be tested separately.
 
-The official image enables both integrations. A minimal Redis/PVA build needs
-neither gRPC/Protobuf nor curl:
-
-```sh
-cmake -S . -B build \
-  -DREDIS_PVXS_IOC_ENABLE_GRPC=OFF \
-  -DREDIS_PVXS_IOC_ENABLE_CHANNELFINDER=OFF
-```
-
-The two options are independent and default to `ON`. A build without gRPC
-rejects configured `rpc_services` explicitly in both `--check-config` and
-startup. Disabling ChannelFinder omits its publication tool and tests; stored
-catalog metadata remains compatible. CMake verifies the pinned Base
-`asRefreshHag(unsigned*)` extension at configuration time.
-
-Ubuntu 24.04:
+On Ubuntu 24.04, install the development packages.
 
 ```sh
 sudo apt-get update
@@ -61,7 +52,7 @@ sudo apt-get install \
   protobuf-compiler protobuf-compiler-grpc python3 redis-server
 ```
 
-macOS with Homebrew:
+For macOS development, use Homebrew.
 
 ```sh
 brew install cmake curl grpc protobuf readline pkg-config python redis
@@ -69,12 +60,20 @@ brew install cmake curl grpc protobuf readline pkg-config python redis
 
 ## Build the pinned EPICS dependencies
 
-Choose a parallel job count appropriate for the machine:
+Use official EPICS Base R7.0.10 and PVXS 1.5.4. The IOC resolves
+[host access groups](access-control.md#host-access-groups) and loads
+the effective policy through the public Base `asInitMem()` API.
+The Linux listener backlog correction is part of upstream PVXS.
+The project patch supplies the native XRM gateway extensions.
+
+Choose a parallel job count for the machine.
 
 ```sh
 JOBS=${JOBS:-4}
 
 python3 scripts/apply-pvxs-patches.py third_party/pvxs
+python3 scripts/apply-pvxs-patches.py --check third_party/pvxs
+python3 tests/pvxs_patch_tests.py --source third_party/pvxs
 make -C third_party/epics-base configure.install src.install -j"$JOBS"
 make -C third_party/epics-base/modules libcom.install -j"$JOBS"
 
@@ -84,26 +83,29 @@ make -C third_party/pvxs/bundle libevent
 make -C third_party/pvxs configure.install setup.install src.install \
   tools.install -j"$JOBS"
 make -C third_party/pvxs/test/proxy -j"$JOBS"
-make -C third_party/pvxs/test/proxy runtests
+make -C third_party/pvxs/test/proxy PROVE_FAILURE=false runtests
 ```
 
 The main service links EPICS `libCom` and standalone PVXS. It does not require
 an EPICS database, `pvxsIoc`, or `iocInit()`.
 
-The proxy extensions are maintained in this repository under `patches/pvxs`.
-They apply to the existing pinned PVXS source revision; there is no additional
-runtime dependency or upstream patch download. The preparation script verifies
-recorded source/output hashes and is safe to rerun after a source overlay.
-Rebuild PVXS after applying it. CMake checks both the installed extension
-header and library symbol before building the IOC.
+The [patch manifest](../patches/pvxs/manifest.json) binds the official
+revision, patch checksum and input and output hashes. The preparation
+script checks the checkout revision when Git metadata is present. It
+checks each target file even after a Docker source overlay. The `--check`
+step requires the complete patch. Rebuild PVXS and its consumers together
+after each patch change. CMake checks the installed header and library
+symbol. The `PROVE_FAILURE=false` setting makes a failed proxy test fail
+the subdirectory build. See [patch maintenance](../patches/pvxs/README.md).
 
 Let PVXS select its libevent libraries. Linking the monolithic `libevent` in
 addition to PVXS's `event_core` and `event_pthreads` dependencies creates
 duplicate event-threading state on macOS and can block PVA server startup.
-The native CI jobs exercise actual PVA server/client operations on Linux amd64,
-Linux arm64, and macOS arm64 to detect this class of build problem.
+Run the native client and server tests after changing the link libraries.
 
 ## Build and test the service
+
+The full build enables both integrations.
 
 ```sh
 JOBS=${JOBS:-4}
@@ -115,15 +117,36 @@ ctest --test-dir build --output-on-failure
 ./build/redis-pvxs-ioc --check-config demo/config.yaml
 ```
 
-For independent native-protocol qualification, build the stock reference peer
-from the modules already pinned in Base and enable its two-way CTest check:
+For a minimal Redis/PVA build, omit the gRPC, Protobuf and curl packages.
+Use a separate build directory.
 
 ```sh
+cmake -S . -B build/minimal \
+  -DREDIS_PVXS_IOC_ENABLE_GRPC=OFF \
+  -DREDIS_PVXS_IOC_ENABLE_CHANNELFINDER=OFF
+cmake --build build/minimal -j"${JOBS:-4}"
+ctest --test-dir build/minimal --output-on-failure
+```
+
+The options are independent and default to `ON`. A build without gRPC
+rejects `rpc_services` in `--check-config` and at startup. Disabling
+ChannelFinder omits its publication tool and tests. Stored catalog
+metadata remains compatible.
+
+On Linux, CTest includes [shared and static Base access checks](../tests/base_access_link.sh).
+The checks require both `libCom.so` and `libCom.a`. The IOC itself uses
+shared Base and PVXS libraries.
+
+For an independent protocol check, build the stock reference peer from
+the modules pinned in Base. Use a fresh directory for each dependency set.
+
+```sh
+reference_dir="$(mktemp -d)"
 python3 tests/build_pva_native_reference.py \
   --source-base third_party/epics-base --built-base third_party/epics-base \
-  --build-dir /tmp/pva-native-reference --jobs 4
+  --build-dir "$reference_dir" --jobs 4
 cmake -S . -B build \
-  -DPVA_NATIVE_REFERENCE_EXECUTABLE=/tmp/pva-native-reference/pva_native_reference
+  -DPVA_NATIVE_REFERENCE_EXECUTABLE="$reference_dir/pva_native_reference"
 cmake --build build -j"$JOBS"
 ctest --test-dir build -R pva_native_reference_e2e --output-on-failure
 ```
@@ -139,17 +162,16 @@ cmake -S . -B build \
   -DCMAKE_PREFIX_PATH="$(brew --prefix grpc);$(brew --prefix protobuf)"
 ```
 
-Rerun CMake after changing `VERSION`; it regenerates the embedded version
-header. Use `-DREDIS_PVXS_IOC_BUILD_TESTS=OFF` only for a build where the test
-binaries are deliberately not wanted.
+After changing `VERSION`, rerun CMake to regenerate the embedded version header.
 
 ## Use existing EPICS Base and PVXS builds
 
 The in-tree revisions are the reproducible default, but CMake can link an
 already-built EPICS Base and PVXS tree. The two installations must use a
 compatible compiler, target architecture, and shared-library ABI.
-The PVXS tree must include this repository's proxy extensions; an unpatched
-external `PVXS_ROOT` is rejected at configuration time.
+Use the selected Base revision and the same PVXS revision and patch.
+An unpatched external `PVXS_ROOT` fails configuration. A successful link
+alone does not verify the exact dependency revisions.
 
 ```sh
 export EPICS_BASE=/opt/epics/base
@@ -180,8 +202,9 @@ instead.
 
 ## Build the container locally
 
-The multi-stage container build compiles the pinned dependencies, service,
-tools, and tests in the same Ubuntu environment used by public CI:
+The multi-stage build compiles the pinned dependencies, service, tools
+and tests in the Ubuntu environment used by image CI. For the smoke test,
+install Docker Compose and `xxd` on the host.
 
 ```sh
 docker build --platform linux/amd64 -t redis-pvxs-ioc:local .
@@ -195,13 +218,12 @@ REDIS_PVXS_IOC_IMAGE=redis-pvxs-ioc:local REDIS_PVXS_IOC_PULL_POLICY=never ./scr
 `packaging/ubuntu.sources` fixes the signed Ubuntu package archive for
 both build and runtime stages. All source dependencies use the committed Git
 submodule revisions. Rebuilds therefore do not silently pick newer system
-packages. This pins dependency inputs; it does not promise byte-identical
-compiler output.
+packages. Compiler output can still differ between builds.
 
 The minimal base has no CA bundle, so a checksum-pinned Ubuntu certificate
 package supplies the initial HTTPS trust roots. APT then installs that package
 normally. Only the fixed archive is configured, and index download errors fail
-the build. The historical archive's freshness expiry is disabled; signature,
+the build. The historical archive's freshness expiry is disabled. Signature,
 package hash, and HTTPS certificate verification remain enabled.
 
 Refresh the base digest and snapshot together in a reviewed change, then run

@@ -2,6 +2,12 @@
 
 ## Users and operators
 
+- [Support and maintenance](maintenance.md) defines the 1.0 target, dependency
+  versions, compatibility rules and artifact locations.
+- [Schema compatibility](configuration.md#schema-compatibility) includes an
+  unversioned example and its schema 1 equivalent.
+- [Upgrade and rollback](operations.md#upgrade-and-rollback) covers saved inputs,
+  consumer checks and recovery after an uncertain command.
 - [Redis-only quick start](redis-only-quickstart.md): adopt the released image
   with a deployment-owned YAML file.
 - [Configuration reference](configuration.md): supported YAML sections, fields,
@@ -22,6 +28,10 @@
 
 ## Integrators
 
+- [Native PVA gateway](configuration.md#pva_gateway) covers explicit upstream
+  addresses, mapping files, access overrides and stale inventories.
+- [XRM proxy](xrm-proxy.md) describes native IOC discovery and mapping.
+- [XRM demultiplexing](xrm-demux.md) covers Redis streams and timestamp validity.
 - [Redis-backed NTNDArray](ntndarray.md): versioned image envelope, validation,
   acquisition-time provenance, and normative-value mapping.
 - [ChannelFinder sync](channelfinder-sync.md): preview and publish configured PV
@@ -47,6 +57,10 @@
 
 ## Maintainers
 
+- [Maintainer handoff](maintenance.md#maintainer-handoff) lists required access,
+  responsibilities and records.
+- [PVXS patch maintenance](../patches/pvxs/README.md) covers patch verification,
+  review and retirement.
 - [Pinned dependency remotes](submodule-remotes.md): public submodule sources and
   pinned revision checks.
 - [Release process](releasing.md): semver, image identity, publishing, and

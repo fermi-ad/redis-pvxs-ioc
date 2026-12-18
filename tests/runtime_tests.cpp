@@ -7,13 +7,16 @@
 #include <pvxs/server.h>
 #include <cassert>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <limits>
 #include <mutex>
 #include <optional>
 #include <thread>
+#include <type_traits>
 #include <vector>
 #include <sys/socket.h>
 
@@ -298,6 +301,80 @@ void exerciseConfirmationTime(const ServerConfig& serverConfig, const RedisBacke
   assertReadback(); runtime->deactivate("done");
 }
 
+template<typename T>
+void exerciseFloatingConfirmation(const ServerConfig& serverConfig, const RedisBackendRegistry& backends,
+                                  RedisAdapter& producer, pvxs::server::Server& server,
+                                  pvxs::client::Context& client, bool array, bool shared) {
+  using Limits = std::numeric_limits<T>;
+  PVConfig config;
+  config.name = std::string(std::is_same_v<T, float> ? "float32" : "float64") +
+      (array ? "-array" : "-scalar") + (shared ? "-shared" : "-separate");
+  config.type = std::is_same_v<T, float> ? PrimitiveType::Float32 : PrimitiveType::Float64;
+  config.shape = array ? Shape::Array : Shape::Scalar;
+  config.read = {"default", config.name + "-read"};
+  config.write = RouteConfig{"default", config.name + "-command"};
+  config.confirm = ConfirmConfig{"default", shared ? config.read.key : config.name + "-ack", 5000};
+  config.transform = LinearTransformConfig{0.5, 0};
+  // A single element has the same wire representation as a Redis scalar.
+  const auto payload = [&](T last) { return array ? std::vector<T>{1, last} : std::vector<T>{last}; };
+  assert(producer.addSingleList<T>(config.read.key, payload(3)).ok());
+  if (!shared) assert(producer.addSingleList<T>(config.confirm->key, payload(3)).ok());
+  auto runtime = makeRuntime(serverConfig, config, backends, {}, 1);
+  runtime->activate();
+  server.addPV(runtime->fullName(), runtime->sharedPV());
+  eventually([&] { return runtime->sourceHealth().back().ready; });
+  const auto put = [&](T last, Completion& result) {
+    auto builder = client.put(runtime->fullName());
+    if (array) {
+      pvxs::shared_array<T> values(2);
+      values[0] = 2;
+      values[1] = last;
+      builder.set("value", values.freeze());
+    } else builder.set("value", last);
+    return builder.result([&result](pvxs::client::Result&& value) { result.complete(std::move(value)); }).exec();
+  };
+
+  // A finite maximum overflows the inverse transform. No invalid put may
+  // reach the command stream, even if the first array element is valid.
+  for (const T invalid : {Limits::quiet_NaN(), Limits::infinity(), -Limits::infinity(), Limits::max()}) {
+    Completion rejected;
+    auto op = put(invalid, rejected);
+    assert(rejected.waitFor(3s) && rejected.error.find("invalid put value") != std::string::npos);
+    assert(!producer.getStreamSnapshot(config.write->key).present());
+  }
+
+  config.transform = LinearTransformConfig{2, 0};
+  runtime->reconfigure(config, 2);
+  Completion pending;
+  auto op = put(Limits::max(), pending);
+  const T expected = Limits::max() / 2;
+  eventually([&] {
+    std::vector<T> raw;
+    return producer.getSingleList<T>(config.write->key, raw).ok() && raw == payload(expected);
+  });
+  // The next finite raw value is within tolerance but overflows on display.
+  for (const T invalid : {Limits::quiet_NaN(), Limits::infinity(), -Limits::infinity(),
+                          std::nextafter(expected, Limits::max())}) {
+    const auto sample = producer.addSingleList<T>(config.confirm->key, payload(invalid));
+    assert(sample.ok());
+    eventually([&] { return runtime->sourceHealth().back().lastValidCursor == sample.id(); });
+    const auto readback = runtime->sharedPV().fetch();
+    const T last = array ? readback["value"].as<pvxs::shared_array<const T>>()[1] : readback["value"].as<T>();
+    if (shared) {
+      assert(!std::isfinite(last));
+      if (!array) assert(readback["alarm.severity"].as<int>() == epicsSevInvalid);
+    } else {
+      assert(last == 6 && readback["alarm.severity"].as<int>() == epicsSevNone);
+    }
+  }
+  assert(!pending.waitFor(100ms));
+  assert(producer.addSingleList<T>(config.confirm->key, payload(expected)).ok());
+  assert(pending.waitFor(3s) && pending.error.empty());
+  assert(runtime->sharedPV().fetch()["alarm.severity"].as<int>() == epicsSevNone);
+  server.removePV(runtime->fullName());
+  runtime->deactivate("done");
+}
+
 int main(int argc, char** argv) {
   auto server = pvxs::server::Config::isolated(AF_INET).build();
   RA_Options options;
@@ -467,6 +544,12 @@ int main(int argc, char** argv) {
 
   exerciseSourceTime(serverConfig, backends, options.cxn.port, server, client);
   exerciseConfirmationTime(serverConfig, backends, options.cxn.port);
+  for (const bool array : {false, true}) {
+    for (const bool shared : {false, true}) {
+      exerciseFloatingConfirmation<float>(serverConfig, backends, producer, server, client, array, shared);
+      exerciseFloatingConfirmation<double>(serverConfig, backends, producer, server, client, array, shared);
+    }
+  }
 
   missing->deactivate("done"); empty->deactivate("done"); gap->deactivate("done");
   client.close(); server.stop(); replacement->deactivate("done");

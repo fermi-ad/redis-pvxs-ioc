@@ -1,8 +1,10 @@
 #pragma once
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <stdexcept>
 #include <string>
 #include <type_traits>
 #include <vector>
@@ -48,11 +50,21 @@ std::vector<T> initialVectorOr(const TypedValue& value, const std::vector<T>& fa
 }
 
 template <typename T>
+T transformCoefficient(double value) {
+  // Do not narrow an out-of-range coefficient. Keep the invalid result
+  // visible to the read alarm and reject it on the write path.
+  if (std::fabs(value) > std::numeric_limits<T>::max()) {
+    return value < 0 ? -std::numeric_limits<T>::infinity() : std::numeric_limits<T>::infinity();
+  }
+  return static_cast<T>(value);
+}
+
+template <typename T>
 T applyForwardTransform(const PVConfig& config, T raw) {
   if constexpr (std::is_floating_point_v<T>) {
     if (config.transform) {
-      return static_cast<T>(raw * static_cast<T>(config.transform->scale) +
-                            static_cast<T>(config.transform->offset));
+      return static_cast<T>(raw * transformCoefficient<T>(config.transform->scale) +
+                            transformCoefficient<T>(config.transform->offset));
     }
   }
   return raw;
@@ -75,24 +87,25 @@ std::vector<T> applyForwardTransform(const PVConfig& config, const std::vector<T
 template <typename T>
 T applyInverseTransform(const PVConfig& config, T present) {
   if constexpr (std::is_floating_point_v<T>) {
+    if (!std::isfinite(present)) throw std::invalid_argument("non-finite put value");
     if (config.transform) {
-      return static_cast<T>((present - static_cast<T>(config.transform->offset)) /
-                            static_cast<T>(config.transform->scale));
+      const T scale = transformCoefficient<T>(config.transform->scale);
+      const T offset = transformCoefficient<T>(config.transform->offset);
+      if (!std::isfinite(scale) || scale == 0 || !std::isfinite(offset))
+        throw std::invalid_argument("invalid transform for PV type");
+      const T raw = (present - offset) / scale;
+      if (!std::isfinite(raw) || !std::isfinite(applyForwardTransform(config, raw)))
+        throw std::invalid_argument("non-finite transform result");
+      return raw;
     }
   }
   return present;
 }
 
 template <typename T>
-std::vector<T> applyInverseTransform(const PVConfig& config, const std::vector<T>& present) {
+std::vector<T> applyInverseTransform(const PVConfig& config, std::vector<T> present) {
   if constexpr (std::is_floating_point_v<T>) {
-    if (config.transform) {
-      std::vector<T> transformed(present);
-      for (auto& item : transformed) {
-        item = applyInverseTransform(config, item);
-      }
-      return transformed;
-    }
+    for (auto& item : present) item = applyInverseTransform(config, item);
   }
   return present;
 }
@@ -122,6 +135,8 @@ std::vector<T> arrayValueFrom(const pvxs::Value& value) {
 template <typename T>
 bool valuesEqual(const T& lhs, const T& rhs) {
   if constexpr (std::is_floating_point_v<T>) {
+    // An infinite operand would make both the difference and tolerance infinite.
+    if (!std::isfinite(lhs) || !std::isfinite(rhs)) return false;
     const auto scale = std::max(std::fabs(lhs), std::fabs(rhs));
     const auto tolerance = std::numeric_limits<T>::epsilon() * std::max<T>(T{1}, scale) * T{8};
     return std::fabs(lhs - rhs) <= tolerance;

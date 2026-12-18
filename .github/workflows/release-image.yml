@@ -14,7 +14,7 @@ on:
         required: true
         type: string
       qualification_run:
-        description: Successful qualification run; mandatory for stable 0.9.0 and later.
+        description: Required for 1.0.0-rc.1 and stable 0.9.0 or later. Use the matching candidate run and digest.
         required: false
         type: string
 
@@ -32,7 +32,7 @@ concurrency:
 
 jobs:
   publish-release:
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' && github.repository == 'fermi-ad/redis-pvxs-ioc'
     runs-on: adlinux3
     timeout-minutes: 30
     env:
@@ -56,6 +56,11 @@ jobs:
         run: |
           git fetch origin main --tags
           case "$RELEASE_TAG" in
+            v1.0.0-rc.1|v1.0.0-rc.1+*)
+              [[ "$QUALIFICATION_RUN" =~ ^[1-9][0-9]*$ ]] || {
+                echo "RC1 requires a successful qualification run" >&2
+                exit 1
+              } ;;
             v[0-9]*.[0-9]*.[0-9]*) ;;
             *) echo "Expected a version tag" >&2; exit 1 ;;
           esac

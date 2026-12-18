@@ -12,6 +12,7 @@ permissions:
 
 jobs:
   publish-candidate:
+    if: github.ref == 'refs/heads/main' && github.repository == 'fermi-ad/redis-pvxs-ioc'
     runs-on: adlinux3
     timeout-minutes: 60
     env:
@@ -26,8 +27,14 @@ jobs:
           echo "DOCKER_CONFIG=$DOCKER_CONFIG" >> "$GITHUB_ENV"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          ref: ${{ github.sha }}
           submodules: recursive
           fetch-depth: 0
+      - name: Verify the candidate revision and dependency inventory
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main
+          python3 scripts/release-image.py source-inputs build/candidate/source-inputs.json
       - name: Registry login
         env:
           REGISTRY_USERNAME: ${{ secrets.ADREGISTRY_INST_USERNAME }}
@@ -47,8 +54,6 @@ jobs:
           VERSION="$(tr -d '\n' < VERSION)"
           REVISION="$(git rev-parse HEAD)"
           IMAGE="${IMAGE_REPO}:candidate-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${REVISION:0:12}"
-          mkdir -p build/candidate
-          python3 scripts/release-image.py source-inputs build/candidate/source-inputs.json
           docker version > build/candidate/docker-version.txt
           docker buildx version > build/candidate/buildx-version.txt
           docker buildx build --builder "$BUILDER" --platform linux/amd64 \

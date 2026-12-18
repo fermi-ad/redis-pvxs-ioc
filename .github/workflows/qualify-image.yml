@@ -33,9 +33,12 @@ jobs:
     # No pull-request or arbitrary-ref code reaches the Fermilab runner.
     if: github.ref == 'refs/heads/main' && github.repository == 'fermi-ad/redis-pvxs-ioc'
     runs-on: adlinux3
-    timeout-minutes: 1560
+    # Allow four hours for the tools build, 60 startup trials, rollback and upload.
+    # The measured soak still requires 24 uninterrupted hours.
+    timeout-minutes: 1680
     env:
       GH_TOKEN: ${{ github.token }}
+      PYTHONDONTWRITEBYTECODE: "1"
     steps:
       - name: Set qualification evidence directory
         run: echo "EVIDENCE=${RUNNER_TEMP}/release-qualification-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_ENV"

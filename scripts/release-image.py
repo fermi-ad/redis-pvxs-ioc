@@ -14,23 +14,22 @@ import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import qualification_contract as qualification
+from qualification_contract import immutable_image
 import qualification_evidence as evidence_api
+import release_provenance as provenance_api
 
-REPOSITORY = "fermi-ad/redis-pvxs-ioc"
-IMAGE_REPOSITORY = "adregistry.fnal.gov/instrumentation/redis-pvxs-ioc"
-SOURCE = "https://github.com/" + REPOSITORY
+REPOSITORY = qualification.REPOSITORY
+IMAGE_REPOSITORY = qualification.IMAGE_REPOSITORY
+SOURCE = qualification.SOURCE
 ROOT = Path(__file__).resolve().parents[1]
 SEMVER = re.compile(
     r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
     r"(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?"
     r"(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?"
 )
-CANDIDATE_CHECKS = {"image", "smoke", "access", "sbom", "provenance", "source-inputs"}
-CANDIDATE_EVIDENCE = {"source-inputs.json", "sbom.json", "provenance.json", "registry-manifest.json"}
-QUALIFICATION_CHECKS = {
-    "full-feature", "minimal", "sanitizers", "redis-pva",
-    "discovery-catalog", "rpc-http", "imaging-600-frames", "capacity", "rollback",
-}
+CANDIDATE_CHECKS = qualification.CANDIDATE_CHECKS
+CANDIDATE_EVIDENCE = qualification.ATTESTATIONS
+RC1 = qualification.RC1
 
 
 def version_parts(version):
@@ -48,12 +47,6 @@ def run(*args, **kwargs):
     return subprocess.check_output(args, text=True, **kwargs).strip()
 
 
-def immutable_image(image):
-    if not re.fullmatch(re.escape(IMAGE_REPOSITORY) + r"@sha256:[0-9a-f]{64}", image):
-        raise ValueError("expected an immutable digest in the project image repository")
-    return image
-
-
 def validate_image(image, version, revision):
     version_parts(version)
     if not re.fullmatch(r"[0-9a-f]{40}", revision):
@@ -66,6 +59,11 @@ def validate_image(image, version, revision):
                           "source": SOURCE, "licenses": "BSD-3-Clause"}.items():
         if labels.get("org.opencontainers.image." + key) != expected:
             raise ValueError("image label mismatch: " + key)
+    if version == RC1:
+        path = "/usr/share/doc/redis-pvxs-ioc/pvxs-manifest.json"
+        expected = qualification.digest(ROOT / provenance_api.MANIFEST)
+        if run("docker", "run", "--rm", "--entrypoint", "/usr/bin/sha256sum", image, path) != f"{expected}  {path}":
+            raise ValueError("image PVXS manifest differs from the reviewed source")
     if run("docker", "run", "--rm", image, "--version") != f"redis-pvxs-ioc {version} ({revision})":
         raise ValueError("binary identity differs from the candidate source")
     run("docker", "run", "--rm", image, "--check-config", "/etc/redis-pvxs-ioc/config.yaml")
@@ -90,18 +88,31 @@ def registry_digest(image):
     return digest
 
 
-def source_inputs(output):
+def checkout_inventory():
     # Reject changed/missing gitlinks and dirty source, including nested trees.
     # This supplements the scanner, which cannot identify every static C++ library.
-    if run("git", "status", "--porcelain", "--untracked-files=all"):
+    if run("git", "status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"):
         raise ValueError("candidate source must be a clean checkout")
     lines = subprocess.check_output(["git", "submodule", "status", "--recursive"], text=True).splitlines()
     if not lines or any(not line.startswith(" ") for line in lines):
         raise ValueError("candidate submodules must be initialized at their pinned revisions")
     modules = [dict(revision=line[1:].split()[0], path=line[1:].split()[1]) for line in lines]
+    contents = {path: (ROOT / path).read_bytes() for path in provenance_api.FILES}
+    source = provenance_api.source_inventory(run("git", "rev-parse", "HEAD"), modules, contents)
+    # The build applies and checks the resulting file hashes inside Docker.
+    # Reject stale inputs before a candidate is sent to the registry.
+    for path, hashes in source["pvxs_patch"]["files"].items():
+        target = ROOT / "third_party/pvxs" / path
+        actual = qualification.digest(target) if target.exists() else None
+        if actual != hashes["before_sha256"]:
+            raise ValueError("candidate PVXS source differs from the pristine input: " + path)
+    return source
+
+
+def source_inputs(output):
+    source = checkout_inventory()
     output.parent.mkdir(parents=True, exist_ok=True)
-    output.write_text(json.dumps(dict(repository=SOURCE, revision=run("git", "rev-parse", "HEAD"),
-        submodules=modules, dockerfile_sha256=hashlib.sha256((ROOT / "Dockerfile").read_bytes()).hexdigest()), indent=2) + "\n")
+    output.write_text(json.dumps(source, indent=2) + "\n")
 
 
 def capture_attestations(image, revision, directory):
@@ -126,8 +137,8 @@ def capture_attestations(image, revision, directory):
     arguments = provenance.get("invocation", {}).get("parameters", {}).get("args", {})
     if arguments.get("build-arg:REDIS_PVXS_IOC_REVISION") != revision:
         raise ValueError("provenance source revision differs from the candidate")
-    source = json.loads((directory / "source-inputs.json").read_text())
-    if source.get("revision") != revision or source.get("repository") != SOURCE or not source.get("submodules"):
+    source = qualification.read(directory, "source-inputs.json")
+    if source.get("revision") != revision or source != checkout_inventory():
         raise ValueError("candidate source inventory is missing or mismatched")
     return {name: hashlib.sha256((directory / name).read_bytes()).hexdigest()
             for name in sorted(CANDIDATE_EVIDENCE)}
@@ -140,37 +151,41 @@ def verify_record(record, run_info, version, revision, kind):
             or run_info["path"] != ".github/workflows/" + workflow):
         raise ValueError("evidence must come from a successful matching trusted workflow run")
     if (record.get("version") != version or record.get("revision") != revision
+            or type(record.get("run_id")) is not int or type(record.get("run_attempt")) is not int
             or record.get("run_id") != run_info["id"]
             or record.get("run_attempt") != run_info["run_attempt"]):
         raise ValueError("candidate identity/run attempt does not match the release")
-    immutable_image(record["image"])
+    immutable_image(record.get("image"))
     if record.get("platform") != "linux/amd64":
         raise ValueError("release evidence must qualify linux/amd64")
-    expected = CANDIDATE_CHECKS if kind == "candidate" else QUALIFICATION_CHECKS
-    if not expected.issubset(record.get("checks", [])):
+    expected = CANDIDATE_CHECKS if kind == "candidate" else qualification.required_checks(version, revision)
+    checks = record.get("checks")
+    if not isinstance(checks, list) or not all(isinstance(c, str) for c in checks) or not expected.issubset(checks):
         raise ValueError("required validation evidence is missing")
-    if kind == "candidate":
-        evidence = record.get("evidence", {})
-        if not CANDIDATE_EVIDENCE.issubset(evidence) or any(
-                not re.fullmatch(r"[0-9a-f]{64}", evidence[name]) for name in CANDIDATE_EVIDENCE):
-            raise ValueError("candidate attestation/source evidence is missing")
+    evidence = record.get("evidence", {})
+    files = CANDIDATE_EVIDENCE if kind == "candidate" else {"proof.json", "policy.json"}
+    if not isinstance(evidence, dict) or any(
+            not isinstance(evidence.get(name), str) or not qualification.HASH.fullmatch(evidence[name]) for name in files):
+        raise ValueError(kind + " requires the complete measured proof bundle")
     if kind == "qualification":
-        if (record.get("schema") != 1 or record.get("soak_seconds", 0) < 86400
-                or record.get("rollback_version") != "0.8.2"
-                or not {"proof.json", "policy.json"}.issubset(record.get("evidence", {}))):
+        qualification.number(record.get("soak_seconds"), "soak duration", minimum=86400)
+        if version == RC1:
+            qualification.integer(record.get("candidate_run"), "candidate run ID", 1)
+            qualification.integer(record.get("candidate_attempt"), "candidate attempt", 1)
+        if (type(record.get("schema")) is not int or record["schema"] != 1
+                or record.get("rollback_version") != qualification.rollback_version(version)):
             raise ValueError("qualification requires the complete measured proof bundle")
     return record
 
 
 def load_record(run_id, version, revision, kind, directory):
-    if not re.fullmatch(r"[0-9]+", str(run_id)):
-        raise ValueError("workflow run ID must be numeric")
-    info = json.loads(run("gh", "api", f"repos/{REPOSITORY}/actions/runs/{run_id}"))
+    if not re.fullmatch(r"[1-9][0-9]{0,18}", str(run_id)):
+        raise ValueError("workflow run ID must be a positive integer")
+    info = evidence_api.api(f"repos/{REPOSITORY}/actions/runs/{run_id}")
     # Validate the workflow before downloading its artifacts.
     name = "candidate-image.yml" if kind == "candidate" else "qualify-image.yml"
-    if (info["conclusion"] != "success" or info["head_sha"] != revision
-            or info["event"] != "workflow_dispatch" or info["path"] != ".github/workflows/" + name):
-        raise ValueError("invalid evidence workflow or source revision")
+    if info.get("id") != int(run_id):
+        raise ValueError("workflow run ID differs from the requested run")
     destination = directory / kind
     # Preflight all archive paths/types/sizes before writing any downloaded
     # bytes. Qualification has nested raw reports, config/ACF and CI evidence.
@@ -179,11 +194,15 @@ def load_record(run_id, version, revision, kind, directory):
     record = qualification.read(destination, kind + ".json")
     verify_record(record, info, version, revision, kind)
     if kind == "candidate":
-        for name in CANDIDATE_EVIDENCE:
-            if hashlib.sha256((destination / name).read_bytes()).hexdigest() != record["evidence"][name]:
-                raise ValueError("candidate evidence checksum differs: " + name)
+        qualification.validate_candidate(record, destination, "", info, version, revision)
     else:
         qualification.verify_bundle(destination, record, info, evidence_api.api)
+        # Match the downloaded candidate to the exact record authenticated
+        # inside the qualification proof, including its attestation hashes.
+        proof = qualification.read(destination, "proof.json")
+        tested = qualification.evidence_path(destination, proof["candidate"]["record"])
+        if qualification.digest(tested) != qualification.digest(directory / "candidate/candidate.json"):
+            raise ValueError("qualification used a different candidate record")
     return record
 
 
@@ -302,6 +321,9 @@ def release(tag, candidate_run, qualification_run):
     core, prerelease = version_parts(version)
     if tag != "v" + version:
         raise ValueError("release tag does not match VERSION")
+    needs_qualification = version.split("+", 1)[0] == RC1 or (core >= (0, 9, 0) and not prerelease)
+    if needs_qualification and not qualification_run:
+        raise ValueError("RC1 and stable 0.9.0 or later require a successful qualification run")
     revision = run("git", "rev-parse", "--verify", "refs/tags/" + tag + "^{commit}")
     if run("git", "rev-parse", "HEAD") != revision:
         raise ValueError("checkout is not the release tag commit")
@@ -310,12 +332,11 @@ def release(tag, candidate_run, qualification_run):
     with tempfile.TemporaryDirectory(prefix="redis-pvxs-release-") as temp:
         directory = Path(temp)
         record = load_record(candidate_run, version, revision, "candidate", directory)
-        if core >= (0, 9, 0) and not prerelease and not qualification_run:
-            raise ValueError("stable 0.9.0 and later require a successful qualification run")
         if qualification_run:
-            qualification = load_record(qualification_run, version, revision, "qualification", directory)
-            if qualification["image"] != record["image"]:
-                raise ValueError("qualification tested a different image")
+            tested = load_record(qualification_run, version, revision, "qualification", directory)
+            if (tested["image"] != record["image"] or tested.get("candidate_run") != record["run_id"]
+                    or tested.get("candidate_attempt") != record["run_attempt"]):
+                raise ValueError("qualification tested a different image, candidate run or attempt")
         image = record["image"]
         run("docker", "pull", image)
         validate_image(image, version, revision)
@@ -364,8 +385,9 @@ def main():
     elif args.command == "validate":
         validate_image(args.image, args.version, args.revision)
     elif args.command == "record":
-        digest = registry_digest(args.image)
-        image = immutable_image(IMAGE_REPOSITORY + "@" + (digest or ""))
+        image = immutable_image(args.image)
+        if registry_digest(image) != image.split("@", 1)[1]:
+            raise ValueError("registry digest differs from the tested candidate")
         revision = run("git", "rev-parse", "HEAD")
         version = (ROOT / "VERSION").read_text().strip()
         # Recheck the pushed bytes before writing a successful record.

@@ -73,10 +73,17 @@ class FakeDaemon:
             name = args[args.index("--name") + 1]
             identifier = self.container(name)
             self.containers[identifier]["HostConfig"]["NetworkMode"] = args[args.index("--network") + 1]
+            self.containers[identifier]["HostConfig"]["Tmpfs"] = dict(
+                args[index + 1].split(":", 1) for index, flag in enumerate(args) if flag == "--tmpfs")
+            self.containers[identifier]["Mounts"] = []
             self.fail_after("container")
             return identifier
         if args[:2] == ("docker", "start"):
             return args[-1]
+        if args[:2] == ("docker", "exec") and args[3:5] == ("/bin/sh", "-ec"):
+            return ""
+        if args[:2] == ("docker", "exec") and args[3:] == ("redis-cli", "PING"):
+            return "PONG"
         if args[:2] == ("docker", "rm"):
             del self.containers[args[-1]]
             return args[-1]
@@ -152,6 +159,38 @@ class PlannedCleanupTests(unittest.TestCase):
         with self.assertRaises(subprocess.TimeoutExpired):
             self.scope.start()
         self.clean()
+
+    def test_gateway_shared_network_is_private_and_removed_before_tools(self):
+        self.scope.start()
+        tools = self.scope.create("tools", "fixture", [])
+        with self.assertRaisesRegex(ValueError, "unowned network"):
+            self.scope.create("ioc", "fixture", [], network_container="foreign")
+        ioc = self.scope.create("ioc", "fixture", [], network_container="tools")
+        create = next(event for event in self.daemon.events if "--pull=never" in event)
+        self.assertEqual(create[create.index("--network") + 1], "container:" + tools)
+        self.assertNotIn("--network-alias", create)
+        self.clean()
+        removed = [event[-1] for event in self.daemon.events if event[:2] == ("docker", "rm")]
+        self.assertEqual(removed, [ioc, tools])
+
+    def test_startup_trials_leave_no_redis_data_volume(self):
+        self.scope.start()
+        self.scope.images.append("redis-pvxs-qualification-tools:" + IDENTITY["scope"])
+        for _ in range(2):
+            self.scope.start_fixture_services()
+            self.scope.stop_fixture_services()
+        creates = [event for event in self.daemon.events if event[:2] == ("docker", "create")]
+        self.assertEqual(len(creates), 4)
+        for event in creates:
+            if collector.REDIS_IMAGE in event:
+                self.assertIn("/data:rw,noexec,nosuid,nodev,size=16m,mode=1777", event)
+                self.assertEqual(event[event.index("--workdir") + 1], "/data")
+                self.assertNotEqual(event[event.index("--user") + 1].split(":")[0], "0")
+            else:
+                self.assertGreaterEqual(int(event[-1]), 1680 * 60)
+        self.scope.images.clear()
+        self.scope.close()
+        self.assertEqual(self.daemon.containers, {})
 
     def test_builder_metadata_creation_with_lost_return_is_recovered_before_bootstrap(self):
         self.daemon.lost = "builder"
@@ -234,7 +273,7 @@ class PlannedCleanupTests(unittest.TestCase):
             def plan_image(self, name): pass
             def persist(self): pass
             def start(self): pass
-            def create(self, *args, **kwargs): pass
+            def start_fixture_services(self): pass
             def close(self): actions.append("scope closed")
         class StubCollector:
             def __init__(self, *args): pass

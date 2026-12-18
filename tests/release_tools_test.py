@@ -1,4 +1,5 @@
 import copy
+import hashlib
 import importlib.util
 import json
 import os
@@ -9,6 +10,8 @@ import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
+
+from release_provenance_fixture import source_fixture
 
 ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location("release_image", ROOT / "scripts/release-image.py")
@@ -65,7 +68,7 @@ class ReleaseTests(unittest.TestCase):
     def test_qualification_requires_soak_rollback_and_integration_evidence(self):
         record, workflow = self.evidence()
         workflow["path"] = ".github/workflows/qualify-image.yml"
-        record.update(checks=list(release.QUALIFICATION_CHECKS), soak_seconds=86400, rollback_version="0.8.2")
+        record.update(checks=list(release.qualification.CHECKS), soak_seconds=86400, rollback_version="0.8.2")
         # Operator-written summary assertions cannot stand in for the actual
         # collector/CI/report/config bundle (validated by qualification tests).
         with self.assertRaisesRegex(ValueError, "proof bundle"):
@@ -105,11 +108,16 @@ class ReleaseTests(unittest.TestCase):
             return json.dumps(values[args[-1].removeprefix("{{json .").removesuffix("}}")])
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary)
-            (directory / "source-inputs.json").write_text(json.dumps({
-                "repository": release.SOURCE, "revision": SHA, "submodules": [{"path": "test", "revision": SHA}]}))
-            with patch.object(release, "run", side_effect=command):
+            source, _ = source_fixture(SHA)
+            (directory / "source-inputs.json").write_text(json.dumps(source))
+            with patch.object(release, "run", side_effect=command), \
+                    patch.object(release, "checkout_inventory", return_value=source):
                 hashes = release.capture_attestations(IMAGE, SHA, directory)
                 self.assertEqual(set(hashes), release.CANDIDATE_EVIDENCE)
+                altered = dict(source, pvxs_manifest_sha256="c" * 64)
+                (directory / "source-inputs.json").write_text(json.dumps(altered))
+                with self.assertRaisesRegex(ValueError, "source inventory"):
+                    release.capture_attestations(IMAGE, SHA, directory)
                 with self.assertRaisesRegex(ValueError, "revision"):
                     release.capture_attestations(IMAGE, "c" * 40, directory)
                 values["Provenance"]["linux/amd64"]["SLSA"].pop("buildConfig")
@@ -167,17 +175,118 @@ class ReleaseTests(unittest.TestCase):
             self.assertEqual(release.promote_digest(IMAGE, "0.8.2"), (target, False))
         self.assertEqual([c[-2] for c in calls if "create" in c], [target])
 
-    def test_stable_release_rejects_missing_qualification_before_promotion(self):
+    def test_rc1_and_stable_reject_missing_qualification_before_promotion(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            (root / "VERSION").write_text("0.9.0\n")
-            (root / "CHANGELOG.md").write_text("## v0.9.0\n\nChanges.\n")
-            with patch.object(release, "ROOT", root), patch.object(release, "run", return_value=SHA), \
-                    patch.object(release, "load_record", return_value=self.evidence()[0]), \
-                    patch.object(release, "promote_digest") as promote:
-                with self.assertRaisesRegex(ValueError, "qualification"):
-                    release.release("v0.9.0", "123", "")
-                promote.assert_not_called()
+            for version in ("0.9.0", "1.0.0", "1.0.0-rc.1", "1.0.0-rc.1+build.1"):
+                (root / "VERSION").write_text(version + "\n")
+                with self.subTest(version=version), patch.object(release, "ROOT", root), \
+                        patch.object(release, "load_record") as load, patch.object(release, "promote_digest") as promote:
+                    with self.assertRaisesRegex(ValueError, "qualification"):
+                        release.release("v" + version, "123", "")
+                    load.assert_not_called()
+                    promote.assert_not_called()
+
+    def test_rc1_rejects_historical_proof_wrong_rollback_and_incomplete_summary(self):
+        record, workflow = self.evidence()
+        workflow["path"] = ".github/workflows/qualify-image.yml"
+        record.update(version=release.RC1, checks=sorted(release.qualification.required_checks(release.RC1)),
+                      schema=1, rollback_version="0.9.0", soak_seconds=86400.0, candidate_run=11, candidate_attempt=1,
+                      evidence={"policy.json": "d" * 64, "proof.json": "e" * 64})
+        release.verify_record(record, workflow, release.RC1, SHA, "qualification")
+        for change in ({"checks": sorted(release.qualification.CHECKS)}, {"rollback_version": "0.8.2"},
+                       {"schema": True}, {"soak_seconds": 86399.99}, {"soak_seconds": float("nan")},
+                       {"evidence": {"policy.json": "d" * 64}}, {"version": "0.9.0"},
+                       {"candidate_run": 0}, {"candidate_attempt": True}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                release.verify_record(dict(record, **change), workflow, release.RC1, SHA, "qualification")
+
+    def test_published_090_retains_its_original_macos_gate(self):
+        revision = release.qualification.BASELINE_REVISION
+        record, workflow = self.evidence()
+        workflow.update(head_sha=revision, path=".github/workflows/qualify-image.yml")
+        record.update(revision=revision, checks=sorted(release.qualification.CHECKS), schema=1,
+                      rollback_version="0.8.2", soak_seconds=86400,
+                      evidence={"policy.json": "d" * 64, "proof.json": "e" * 64})
+        with self.assertRaisesRegex(ValueError, "validation evidence"):
+            release.verify_record(record, workflow, "0.9.0", revision, "qualification")
+        record["checks"].append("native-macos")
+        release.verify_record(record, workflow, "0.9.0", revision, "qualification")
+
+    def test_rc1_rejects_mismatched_candidate_even_with_same_digest(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "VERSION").write_text(release.RC1)
+            (root / "CHANGELOG.md").write_text("## v" + release.RC1 + "\n\nChanges.\n")
+            candidate = dict(self.evidence()[0], version=release.RC1)
+            tested = dict(image=IMAGE, candidate_run=123, candidate_attempt=2)
+            for change in ({"candidate_run": 124}, {"candidate_attempt": 1}, {"image": IMAGE[:-1] + "0"}):
+                with self.subTest(change=change), patch.object(release, "ROOT", root), \
+                        patch.object(release, "run", return_value=SHA), \
+                        patch.object(release, "load_record", side_effect=[candidate, dict(tested, **change)]), \
+                        patch.object(release, "promote_digest") as promote:
+                    with self.assertRaisesRegex(ValueError, "different image, candidate run or attempt"):
+                        release.release("v" + release.RC1, "123", "456")
+                    promote.assert_not_called()
+
+    def test_invalid_qualification_workflow_rejected_before_artifact_download(self):
+        repository = dict(full_name=release.REPOSITORY)
+        info = dict(self.evidence()[1], path=".github/workflows/qualify-image.yml",
+                    status="completed", head_branch="main", head_repository=repository, repository=repository,
+                    run_started_at="2026-09-11T10:20:30Z", updated_at="2026-09-12T11:21:31Z")
+        changes = ({"conclusion": "failure"}, {"head_sha": "b" * 40}, {"id": 124},
+                   {"status": "in_progress"}, {"head_branch": "dev/test"}, {"event": "pull_request"},
+                   {"head_repository": dict(full_name="fork/redis-pvxs-ioc")})
+        for change in changes:
+            with self.subTest(change=change), patch.object(release.evidence_api, "api", return_value=dict(info, **change)), \
+                    patch.object(release.evidence_api, "artifact") as download:
+                with self.assertRaises(ValueError):
+                    release.load_record("123", release.RC1, SHA, "qualification", ROOT)
+                download.assert_not_called()
+
+    def test_release_revalidates_complete_bundle_and_exact_candidate_before_promotion(self):
+        # Exercise the real verifier with test doubles only at GitHub, Git,
+        # Docker and publication boundaries. No release operations run here.
+        from qualification_tools_test import ProofFixture
+        for version in ("0.9.0", release.RC1):
+            with self.subTest(version=version), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                (root / "VERSION").write_text(version)
+                (root / "CHANGELOG.md").write_text("## v" + version + "\n\nChanges.\n")
+                fixture = ProofFixture(root / "evidence", version=version)
+                (fixture.directory / "qualification.json").write_text(json.dumps(fixture.record))
+
+                def download(info, kind, destination):
+                    if kind == "candidate":
+                        shutil.copytree(fixture.directory / "candidate", destination)
+                        if fault == "replaced":
+                            record = destination / "candidate.json"
+                            record.write_text(record.read_text() + "\n")
+                    else:
+                        shutil.copytree(fixture.directory, destination)
+                        if fault == "incomplete":
+                            (destination / "proof.json").unlink()
+
+                for fault in ("incomplete", "replaced", None):
+                    with self.subTest(fault=fault), patch.object(release, "ROOT", root), \
+                            patch.object(release, "run", return_value=SHA), patch.object(release.subprocess, "run"), \
+                            patch.object(release.evidence_api, "api", side_effect=fixture.api), \
+                            patch.object(release.evidence_api, "artifact", side_effect=download), \
+                            patch.object(release, "validate_image") as validate, \
+                            patch.object(release, "promote_digest", return_value=("image-tag", False)) as promote, \
+                            patch.object(release, "publish_release") as publish:
+                        if fault:
+                            with self.assertRaisesRegex(ValueError, "evidence missing|different candidate record"):
+                                release.release("v" + version, "11", "100")
+                            validate.assert_not_called()
+                            promote.assert_not_called()
+                            publish.assert_not_called()
+                        else:
+                            release.release("v" + version, "11", "100")
+                            validate.assert_called_once_with(IMAGE, version, SHA)
+                            promote.assert_called_once_with(IMAGE, version)
+                            publish.assert_called_once()
+                            self.assertEqual(bool(publish.call_args.args[3]), version == release.RC1)
 
     def test_existing_draft_is_published_with_final_stable_classification(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -306,6 +415,99 @@ class ReleaseTests(unittest.TestCase):
         missing = subprocess.CompletedProcess([], 1, "", "release not found")
         with patch.object(release.subprocess, "run", return_value=missing):
             self.assertIsNone(release.existing_release("v0.9.0"))
+
+
+class ProvenanceTests(unittest.TestCase):
+    def test_inventory_matches_exact_commit_and_pinned_manifest(self):
+        source, responses = source_fixture(SHA)
+        validate = release.provenance_api.validate_source_inputs
+        self.assertEqual(set(responses), release.provenance_api.source_endpoints(SHA))
+        validate(source, SHA, responses.__getitem__)
+        for field in ("revision", "epics_base", "pvxs_patch", "pvxs_manifest_sha256", "dockerfile_sha256"):
+            altered = copy.deepcopy(source)
+            altered.pop(field)
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, "reviewed commit"):
+                validate(altered, SHA, responses.__getitem__)
+        for field in ("base_revision", "base_url", "patch_sha256", "api_version", "files"):
+            altered = copy.deepcopy(source)
+            altered["pvxs_patch"][field] = True if field == "api_version" else "wrong"
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, "reviewed commit"):
+                validate(altered, SHA, responses.__getitem__)
+        for key in ("before_sha256", "after_sha256"):
+            altered = copy.deepcopy(source)
+            altered["pvxs_patch"]["files"]["src/client.cpp"][key] = "c" * 64
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, "reviewed commit"):
+                validate(altered, SHA, responses.__getitem__)
+
+    def test_reviewed_gitlinks_patch_bytes_and_official_urls_are_required(self):
+        source, responses = source_fixture(SHA)
+        tree = next(value for name, value in responses.items() if "/git/trees/" in name)
+        tree["truncated"] = True
+        with self.assertRaisesRegex(ValueError, "incomplete"):
+            release.provenance_api.validate_source_inputs(source, SHA, responses.__getitem__)
+        tree["truncated"] = False
+        for index in range(len(tree["tree"])):
+            changed = copy.deepcopy(source)
+            changed["submodules"][index]["revision"] = "f" * 40
+            with self.subTest(index=index), self.assertRaisesRegex(ValueError, "gitlinks"):
+                release.provenance_api.validate_source_inputs(changed, SHA, responses.__getitem__)
+            if tree["tree"][index]["path"] in ("third_party/epics-base", "third_party/pvxs"):
+                altered = copy.deepcopy(responses)
+                git_tree = next(value for name, value in altered.items() if "/git/trees/" in name)
+                git_tree["tree"][index]["sha"] = "f" * 40
+                with self.subTest(index=index), self.assertRaisesRegex(ValueError, "official"):
+                    release.provenance_api.validate_source_inputs(changed, SHA, altered.__getitem__)
+        files = {path: (ROOT / path).read_bytes() for path in release.provenance_api.FILES}
+        for name in ("epics-base", "pvxs"):
+            data = dict(files)
+            url = f"https://github.com/epics-base/{name}.git".encode()
+            data[".gitmodules"] = files[".gitmodules"].replace(url, b"https://github.com/fork/source.git")
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "official"):
+                release.provenance_api.source_inventory(SHA, source["submodules"], data)
+        files[release.provenance_api.PATCH] += b"changed"
+        with self.assertRaisesRegex(ValueError, "patch checksum"):
+            release.provenance_api.source_inventory(SHA, source["submodules"], files)
+
+    def test_candidate_inventory_rejects_modified_pristine_inputs(self):
+        source, _ = source_fixture(SHA)
+        status = "".join(f" {item['revision']} {item['path']}\n" for item in source["submodules"])
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for path in release.provenance_api.FILES:
+                (root / path).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(ROOT / path, root / path)
+            pristine = root / "third_party/pvxs/src/client.cpp"
+            pristine.parent.mkdir(parents=True)
+            pristine.write_bytes(b"pristine source\n")
+            manifest = source["pvxs_patch"]
+            manifest["files"] = {"src/client.cpp": dict(before_sha256=hashlib.sha256(pristine.read_bytes()).hexdigest(),
+                                                        after_sha256="a" * 64)}
+            (root / release.provenance_api.MANIFEST).write_text(json.dumps(manifest))
+            output = root / "build/source-inputs.json"
+            with patch.object(release, "ROOT", root), patch.object(release, "run", side_effect=["", SHA, "", SHA]), \
+                    patch.object(release.subprocess, "check_output", return_value=status):
+                release.source_inputs(output)
+                self.assertEqual(json.loads(output.read_text())["pvxs_patch"], manifest)
+                pristine.write_bytes(b"wrong bytes")
+                with self.assertRaisesRegex(ValueError, "pristine input"):
+                    release.source_inputs(output)
+
+    def test_rc1_runtime_image_must_contain_the_reviewed_manifest(self):
+        labels = {"org.opencontainers.image." + key: value for key, value in
+                  dict(version=release.RC1, revision=SHA, source=release.SOURCE, licenses="BSD-3-Clause").items()}
+        info = json.dumps([dict(Os="linux", Architecture="amd64", Config=dict(Labels=labels))])
+        path = "/usr/share/doc/redis-pvxs-ioc/pvxs-manifest.json"
+        expected = hashlib.sha256((ROOT / "patches/pvxs/manifest.json").read_bytes()).hexdigest()
+        for digest in ("f" * 64, expected):
+            checks = [info, digest + "  " + path, f"redis-pvxs-ioc {release.RC1} ({SHA})", "", ""]
+            with self.subTest(digest=digest), patch.object(release, "run", side_effect=checks) as run:
+                if digest == expected:
+                    release.validate_image(IMAGE, release.RC1, SHA)
+                else:
+                    with self.assertRaisesRegex(ValueError, "PVXS manifest"):
+                        release.validate_image(IMAGE, release.RC1, SHA)
+                    self.assertEqual(run.call_count, 2)
+                run.assert_any_call("docker", "run", "--rm", "--entrypoint", "/usr/bin/sha256sum", IMAGE, path)
 
 
 class SmokeTests(unittest.TestCase):

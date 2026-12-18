@@ -62,7 +62,8 @@ def seal_preflight(directory, proof):
     responses for local active verification; promotion re-authenticates live.
     No credentials or arbitrary/offline API input are accepted here.
     """
-    tag_endpoint = f"repos/{REPOSITORY}/git/ref/tags/v0.8.2"
+    baseline = contract.rollback_version(proof["identity"]["version"])
+    tag_endpoint = f"repos/{REPOSITORY}/git/ref/tags/v{baseline}"
     responses = {tag_endpoint: api(tag_endpoint)}
     endpoints = contract.snapshot_endpoints(directory, proof, responses[tag_endpoint].get("object"))
     for endpoint in sorted(endpoints - {tag_endpoint}):
@@ -77,7 +78,7 @@ def seal_preflight(directory, proof):
             and own["run_attempt"] == identity["run_attempt"],
             "qualification run attempt changed before collection")
     contract.validate_external_evidence(directory, proof, identity, captured)
-    contract.validate_baseline_evidence(directory, proof["rollback"], captured)
+    contract.validate_baseline_evidence(directory, proof["rollback"], captured, baseline)
     snapshot = dict(schema=1, identity=identity, captured_at=utc(), responses=responses)
     path = directory / "ci/github-preflight.json"
     require(not path.exists(), "GitHub preflight snapshot already exists")

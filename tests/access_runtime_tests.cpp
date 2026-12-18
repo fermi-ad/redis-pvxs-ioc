@@ -20,6 +20,20 @@
 
 using namespace redis_pvxs_ioc;
 
+class InvalidAccountChannel final : public pvxs::server::ChannelControl {
+public:
+  InvalidAccountChannel(std::shared_ptr<pvxs::server::ClientCredentials> credentials, bool& closed)
+      : ChannelControl("secured", credentials, None), closed_(closed) {}
+  void onOp(std::function<void(std::unique_ptr<pvxs::server::ConnectOp>&&)>&&) override { assert(false); }
+  void onRPC(std::function<void(std::unique_ptr<pvxs::server::ExecOp>&&, pvxs::Value&&)>&&) override { assert(false); }
+  void onSubscribe(std::function<void(std::unique_ptr<pvxs::server::MonitorSetupOp>&&)>&&) override { assert(false); }
+  void onClose(std::function<void(const std::string&)>&&) override { assert(false); }
+  void close() override { closed_ = true; }
+private:
+  void _updateInfo(const std::shared_ptr<const pvxs::server::ReportInfo>&) override {}
+  bool& closed_;
+};
+
 template<class F> void eventually(F predicate) {
   const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
   while (!predicate()) {
@@ -79,6 +93,15 @@ int main() {
   });
   mailbox.open(initial);
   controller->addPV("secured", mailbox, AccessAssignment{"TEST", 0});
+  {
+    auto invalid = std::make_shared<pvxs::server::ClientCredentials>();
+    invalid->peer = "127.0.0.1:12345";
+    invalid->method = "ca";
+    invalid->account = std::string("alice\0/other", 12);
+    bool closed = false;
+    controller->source()->onCreate(std::make_unique<InvalidAccountChannel>(invalid, closed));
+    assert(closed && controller->status().activeClients == 0);
+  }
 
   std::atomic<uint64_t> rpcCalls{0u};
   auto rpc = pvxs::server::SharedPV::buildReadonly();
@@ -279,6 +302,44 @@ int main() {
   const auto trapped = std::to_string(before.authorizedOperations + 2u);
   assert((records == std::vector<AuditRecord>{{trapped, "authorization", "put", "allowed"},
                                                {trapped, "completion", "put", "success"}}));
+
+  // Keep both channels connected across a staged activation. Emulate an
+  // exception in post-publication cleanup by omitting finishConfiguration().
+  const auto writeAuditPolicy = [&](const std::string& option) {
+    writePolicy("ASG(TEST) { RULE(0, WRITE, " + option + ") }\n"
+                "ASG(RPC) { RULE(0, WRITE, " + option + ") }\n"
+                "ASG(DENIED_RPC) { RULE(0, NONE) }\n");
+  };
+  writeAuditPolicy("NOTRAPWRITE");
+  assert(controller->reload("audit-off", error));
+  client.put("secured").set("value", 48).exec()->wait(3.);
+  client.rpc("secured-rpc", rpcRequest.clone()).exec()->wait(3.);
+  auto queued = client.put("secured").set("value", 100).exec();
+  eventually([&] { std::lock_guard<std::mutex> guard(pendingMutex); return bool(pending); });
+  const auto baseId = controller->status().authorizedOperations;
+  writeAuditPolicy("TRAPWRITE");
+  auto prepared = controller->prepareConfiguration(config, {"TEST", "RPC", "DENIED_RPC"});
+  assert(controller->activateConfiguration(prepared, error));
+  // The old operation cannot bypass the new audit requirement at dispatch
+  // or at the final transport commit.
+  std::unique_ptr<pvxs::server::ExecOp> admitted;
+  { std::lock_guard<std::mutex> guard(pendingMutex); admitted = std::move(pending); }
+  bool committed = false;
+  assert(!authorizeWriteCommit(*admitted, [&] { committed = true; return true; }));
+  assert(!committed && !authorizeWriteDispatch(*admitted, initial));
+  admitted->error("audit option changed");
+  admitted.reset();
+  try { queued->wait(3.); assert(false); }
+  catch (const pvxs::client::RemoteError&) {}
+  CapturedStderr staged;
+  client.put("secured").set("value", 49).exec()->wait(3.);
+  prepared.reset();
+  client.rpc("secured-rpc", rpcRequest.clone()).exec()->wait(3.);
+  assert(client.get("secured").exec()->wait(3.)["value"].as<int32_t>() == 49);
+  const auto putId = std::to_string(baseId + 1), rpcId = std::to_string(baseId + 2);
+  assert((auditRecords(staged.finish()) == std::vector<AuditRecord>{
+      {putId, "authorization", "put", "allowed"}, {putId, "completion", "put", "success"},
+      {rpcId, "authorization", "rpc", "allowed"}, {rpcId, "completion", "rpc", "success"}}));
 
   client.close();
   eventually([&] { return controller->status().activeClients == 0; });

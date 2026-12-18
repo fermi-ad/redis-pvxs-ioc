@@ -79,7 +79,7 @@ ASG(SECURED) {
   AccessController access(config, [&](const std::string& name) {
     assert(name == "node.example" || name == "alias.example");
     ++queries;
-    if (name == "node.example" && delay.exchange(false)) {
+    if (name == "alias.example" && delay.exchange(false)) {
       const auto stale = address;
       entered.set_value();
       assert(resume.wait_for(5s) == std::future_status::ready);
@@ -147,8 +147,11 @@ ASG(SECURED) {
   assert(access.restorePrevious(error));
   assert(!asCheckPut(local) && access.status().generation == 1u);
   const auto changes = access.status().hagChanges;
+  const auto beforeResume = queries.load();
   release.set_value();
   refresh();
+  // Only the two fresh lookups ran. The stale pass skipped node.example.
+  assert(queries == beforeResume + 2u);
   assert(!asCheckPut(local) && access.status().hagChanges == changes);
   assert(asRemoveClient(&local) == 0 && asRemoveClient(&remote) == 0);
   assert(asRemoveMember(&member) == 0);
@@ -246,9 +249,25 @@ ASG(OPERATORS) {
   assert(error.find("undefined group 'typo'") != std::string::npos);
   for (const auto* invalid : {"HAG(group) {}", "HAG(group) { 127.0.0.256 }",
                               "HAG(group) { ::1 }", "HAG(group) { host:70000 }",
-                              "ASG(DEFAULT) { RULE(0, write) }"}) {
+                              "ASG(DEFAULT) { RULE(0, write) }", "ASG(DEFAULT) {}",
+                              "ASG(DEFAULT) { RULE(0, WRITE) {} }",
+                              "ASG(DEFAULT) { RULE(0, WRITE) { HAG(later) } } HAG(later) { host }",
+                              "ASG(DEFAULT) { RULE(0, WRITE) { UAG(later) } } UAG(later) { bob }"}) {
     file.write(invalid);
     assert(!validates(config, {}, &error));
+  }
+  file.write("HAG(empty)\nASG(DEFAULT) { RULE(0, WRITE) { HAG(empty) } }\n");
+  assert(validates(config, {"DEFAULT"}));
+  {
+    AccessController empty(config);
+    assert(empty.start({"DEFAULT"}, error));
+    ASMEMBERPVT member = nullptr;
+    ASCLIENTPVT client = nullptr;
+    char host[] = "127.0.0.1";
+    assert(asAddMember(&member, "DEFAULT") == 0);
+    assert(asAddClient(&client, member, 0, "bob", host) == 0);
+    assert(!asCheckPut(client));
+    assert(asRemoveClient(&client) == 0 && asRemoveMember(&member) == 0);
   }
 
   file.write("ASG(DATA) { RULE(0, READ) }\nASG(DATA) { RULE(0, WRITE) }\n");

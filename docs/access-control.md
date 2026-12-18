@@ -68,7 +68,9 @@ Use uppercase ACF keywords. Define every assigned access security group
 (`ASG`). A `RULE` accepts access security level (ASL) 0 or 1, rights
 `NONE`, `READ` or `WRITE`, and an optional `TRAPWRITE` or `NOTRAPWRITE`.
 Only user access groups (`UAG`) and host access groups (`HAG`) can restrict
-a rule. The validator rejects unknown constructs, `CALC()` and `INPA`
+a rule. Define each UAG and HAG before a rule references it. When braces
+are present, an ASG or RULE body must contain at least one entry.
+The validator rejects unknown constructs, `CALC()` and `INPA`
 through `INPU`. It reports the line and column of the error.
 `--check-config` validates the expanded source policy without activating it
 or checking DNS. Test the actual permissions after startup.
@@ -80,8 +82,8 @@ At startup and on policy reload, it resolves host access group (HAG)
 names before activation. A numeric IPv4 entry needs no lookup. For each
 distinct hostname, the IOC uses the first IPv4 address from the system
 resolver. A port on a host entry does not restrict the client's port.
-Duplicate addresses count once in a group. In the operator file, provide
-at least one member per group. Invalid numeric addresses, IPv6 literals
+Duplicate addresses count once in a group. Use bare `HAG(name)` for an
+empty host group. Empty braces are invalid. Invalid numeric addresses, IPv6 literals
 and ports above 65535 fail validation.
 
 For policies with hostnames, a worker repeats resolution 60 seconds after
@@ -89,7 +91,8 @@ the previous pass completes. This interval is independent of the file
 watcher and DNS TTL. Resolver latency and caching can delay detection of a
 change. Existing rights remain in force until the result takes effect.
 The lookup runs outside the access lock. A result for an older policy
-cannot replace a newer policy.
+cannot replace a newer policy. The worker checks for cancellation between
+lookups. Shutdown can wait for the current system resolver call.
 
 If resolution fails, the next effective policy omits that hostname with
 no grace period. Other valid members and independent grants still apply.
@@ -106,6 +109,10 @@ Check the IOC log for `HAG host unresolved`, `HAG membership updated` or
 operations. The fingerprint alone cannot prove current rights.
 
 ## Authorization behavior
+
+The IOC closes a channel if its account or role contains an embedded NUL.
+An audit-only change to `TRAPWRITE` takes effect during policy activation,
+even if the underlying write permission stays the same.
 
 PVA GET, GET_FIELD, ARRAY reads and monitor setup require EPICS `READ`.
 PUT, PUT_GET, PROCESS, ARRAY writes and RPC require `WRITE`. A GET requesting

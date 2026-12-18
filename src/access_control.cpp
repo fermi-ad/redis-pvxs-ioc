@@ -20,6 +20,7 @@
 #include <mutex>
 #include <netdb.h>
 #include <optional>
+#include <shared_mutex>
 #include <sstream>
 #include <stdexcept>
 #include <unordered_map>
@@ -325,13 +326,6 @@ public:
         acfError(peek(), "unknown top-level construct '" + peek().text + "'");
       }
     }
-    for (const auto& reference : references_) {
-      const auto& definitions = reference.kind == "UAG" ? uags_ : hags_;
-      if (definitions.count(reference.name) == 0u) {
-        acfError(reference.token,
-                 reference.kind + " references undefined group '" + reference.name + "'");
-      }
-    }
     groups.insert("DEFAULT");
     return groups;
   }
@@ -405,6 +399,11 @@ private:
     if (!definitions.insert(definition).second) {
       acfError(tokens_[position_ - 1u], "duplicate " + keyword + " '" + definition + "'");
     }
+    if (keyword == "HAG" && (done() || peek().text != "{")) {
+      const auto offset = tokens_[position_ - 1u].offset + 1u;
+      policy_.hosts.push_back({definition, offset, offset, {}, {}});
+      return;
+    }
     HostGroup group{definition, peek().offset, 0u, {}, {}};
     expect("{");
     while (true) {
@@ -425,6 +424,7 @@ private:
   std::string parseAsg() {
     const auto group = definitionName("ASG");
     expect("{");
+    if (peek().text == "}") acfError(peek(), "empty ASG body");
     while (peek().text != "}") parseRule(group);
     expect("}");
     return group;
@@ -460,6 +460,7 @@ private:
     expect(")");
     if (!done() && peek().text == "{") {
       expect("{");
+      if (peek().text == "}") acfError(peek(), "empty RULE body");
       while (peek().text != "}") {
         rejectDeferred(peek());
         const auto condition = peek().text;
@@ -467,8 +468,10 @@ private:
           acfError(peek(), "only UAG and HAG conditions are supported in RULE");
         }
         const auto token = peek();
+        const auto& definitions = condition == "UAG" ? uags_ : hags_;
         for (const auto& referenced : callNames(condition)) {
-          references_.push_back({condition, referenced, token});
+          if (!definitions.count(referenced))
+            acfError(token, condition + " references undefined group '" + referenced + "'");
           (condition == "UAG" ? write.users : write.hosts).push_back(referenced);
         }
       }
@@ -482,12 +485,6 @@ private:
   size_t position_ = 0u;
   std::set<std::string> uags_;
   std::set<std::string> hags_;
-  struct Reference {
-    std::string kind;
-    std::string name;
-    Token token;
-  };
-  std::vector<Reference> references_;
 };
 
 PreparedPolicy preparePolicy(const AccessConfig& config,
@@ -518,7 +515,8 @@ struct ResolvedPolicy {
     const auto matches = [](const std::vector<std::string>& names, const GroupMembers& groups,
                             const std::string& value) {
       return names.empty() || std::any_of(names.begin(), names.end(), [&](const auto& name) {
-        return groups.at(name).count(value) != 0;
+        const auto group = groups.find(name);
+        return group != groups.end() && group->second.count(value) != 0;
       });
     };
     const auto rules = source->writes.find(assignment.asg);
@@ -533,22 +531,27 @@ struct ResolvedPolicy {
 };
 
 using PolicyPtr = std::shared_ptr<const ResolvedPolicy>;
+using CancelLookup = std::shared_ptr<std::atomic<bool>>;
 
 PolicyPtr resolvePolicy(std::shared_ptr<const PreparedPolicy> policy,
-                        const AccessController::HostResolver& resolver) {
+                        const AccessController::HostResolver& resolver,
+                        const CancelLookup& cancelled = {}) {
   auto result = std::make_shared<ResolvedPolicy>();
   result->source = policy;
   std::map<std::string, std::string> answers;
   size_t offset = 0;
   for (const auto& group : policy->hosts) {
+    if (cancelled && cancelled->load()) return {};
     auto& members = result->hosts[group.name];
     members = group.addresses;
     for (const auto& name : group.names) {
       const auto inserted = answers.try_emplace(name);
       auto& address = inserted.first->second;
       if (inserted.second) {
+        if (cancelled && cancelled->load()) return {};
         try { address = resolver(name); }
         catch (const std::exception&) { address.clear(); }
+        if (cancelled && cancelled->load()) return {};
         in_addr numeric{};
         if (inet_pton(AF_INET, address.c_str(), &numeric) != 1 || address != ipv4Text(numeric)) {
           address.clear();
@@ -593,6 +596,11 @@ std::string clientHost(const std::string& peer) {
 }
 
 std::vector<std::string> clientUsers(const pvxs::server::ClientCredentials& credentials) {
+  // Base and the system role lookup accept C strings. Reject an identity
+  // that would be truncated before either lookup.
+  if (credentials.account.find('\0') != std::string::npos ||
+      credentials.method.find('\0') != std::string::npos ||
+      credentials.peer.find('\0') != std::string::npos) return {};
   std::vector<std::string> users;
   if (credentials.method == "ca") {
     const auto slash = credentials.account.find_last_of('/');
@@ -600,7 +608,10 @@ std::vector<std::string> clientUsers(const pvxs::server::ClientCredentials& cred
   } else {
     users.push_back(credentials.method + "/" + credentials.account);
   }
-  for (const auto& role : credentials.roles()) users.push_back("role/" + role);
+  for (const auto& role : credentials.roles()) {
+    if (role.find('\0') != std::string::npos) return {};
+    users.push_back("role/" + role);
+  }
   return users;
 }
 
@@ -693,6 +704,7 @@ struct AccessController::Impl : public std::enable_shared_from_this<AccessContro
   AccessConfig config;
   mutable std::mutex mutex;
   std::mutex reloadMutex;
+  std::shared_mutex writeGate;
   std::shared_ptr<PVRegistry> registry;
   std::unordered_map<std::string, std::shared_ptr<AccessMember>> members;
   std::vector<std::weak_ptr<ChannelState>> dirty;
@@ -713,6 +725,7 @@ struct AccessController::Impl : public std::enable_shared_from_this<AccessContro
   // Serialized by reloadMutex. The internal revision never rolls back.
   uint64_t revision = 0, resolvingRevision = 0;
   std::future<PolicyPtr> resolving;
+  CancelLookup cancelLookup;
   std::chrono::steady_clock::time_point nextLookup{};
   std::atomic<uint64_t> hagRefreshes{0}, hagChanges{0};
   AccessConfig previousConfig;
@@ -737,6 +750,7 @@ struct AccessController::Impl : public std::enable_shared_from_this<AccessContro
                     std::string& error);
   void markDirty(const std::weak_ptr<ChannelState>& state);
   void drainDirty();
+  void collectClientsLocked(std::vector<std::shared_ptr<ChannelState>>& live);
   void recomputeAllClients();
   // id is the admitted operation's audit id for a dispatch-time denial; zero
   // for requests refused at admission, which were never assigned one.
@@ -775,8 +789,17 @@ public:
     clients.emplace_back(state);
   }
 
-  void closeClients();
-  std::vector<std::shared_ptr<ChannelState>> liveClients();
+  void appendClients(std::vector<std::shared_ptr<ChannelState>>& live) {
+    std::lock_guard<std::mutex> guard(mutex);
+    for (auto it = clients.begin(); it != clients.end();) {
+      if (auto state = it->lock()) {
+        live.emplace_back(std::move(state));
+        ++it;
+      } else {
+        it = clients.erase(it);
+      }
+    }
+  }
 
   AccessAssignment assignment;
   ASMEMBERPVT member = nullptr;
@@ -826,20 +849,41 @@ public:
 
   uint8_t loadRights() const { return rights.load(std::memory_order_acquire); }
   std::pair<uint8_t, uint64_t> admission() {
+    std::shared_lock<std::shared_mutex> policy(owner.writeGate);
     std::lock_guard<std::mutex> fence(dispatchFence);
     return {rights.load(std::memory_order_acquire), rightsEpoch.load(std::memory_order_acquire)};
   }
 
-  bool recomputeLocked() {
+  uint8_t calculateRightsLocked(const ResolvedPolicy& policy) const {
     uint8_t next = 0u;
     for (size_t index = 0; index < clients.size(); ++index) {
       const auto client = clients[index];
       if (asCheckGet(client)) next |= kRead;
       if (asCheckPut(client)) {
         next |= kWrite;
-        if (owner.active->trapWrite(member->assignment, users[index], host)) next |= kTrapWrite;
+        if (policy.trapWrite(member->assignment, users[index], host)) next |= kTrapWrite;
       }
     }
+    return next;
+  }
+
+  // Base calls accessChanged for a grant change only. A different WRITE
+  // rule can change the audit option while retaining the same grant.
+  // Both writeGate and baseMutex are held until publication completes.
+  void refreshAuditLocked(const ResolvedPolicy& policy) {
+    const auto current = loadRights();
+    if (!(current & kWrite)) return; // A callback already invalidated changed grants.
+    const auto next = calculateRightsLocked(policy);
+    if (current == next) return;
+    std::lock_guard<std::mutex> fence(dispatchFence);
+    rightsBeforeChange.store(current, std::memory_order_release);
+    rights.store(next, std::memory_order_release);
+    ++rightsEpoch;
+    owner.recomputeNeeded = true; // Retry deferred channel close if cleanup is interrupted.
+  }
+
+  bool recomputeLocked() {
+    const auto next = calculateRightsLocked(*owner.active);
     uint8_t current;
     {
       std::lock_guard<std::mutex> fence(dispatchFence);
@@ -905,27 +949,6 @@ public:
   std::atomic<bool> initialized{false};
   bool counted = false;
 };
-
-void AccessMember::closeClients() {
-  const auto live = liveClients();
-  for (const auto& state : live) state->closer->close();
-}
-
-std::vector<std::shared_ptr<ChannelState>> AccessMember::liveClients() {
-  std::vector<std::shared_ptr<ChannelState>> live;
-  {
-    std::lock_guard<std::mutex> guard(mutex);
-    for (auto it = clients.begin(); it != clients.end();) {
-      if (auto state = it->lock()) {
-        live.emplace_back(std::move(state));
-        ++it;
-      } else {
-        it = clients.erase(it);
-      }
-    }
-  }
-  return live;
-}
 
 struct AccessOperation {
   std::shared_ptr<ChannelState> state;
@@ -1002,6 +1025,8 @@ public:
     return false;
   }
   bool commit(const std::function<bool()>& action) noexcept override {
+    std::shared_lock<std::shared_mutex> policy(state_->owner.writeGate, std::try_to_lock);
+    if (!policy.owns_lock()) return false;
     std::unique_lock<std::mutex> fence(state_->dispatchFence, std::try_to_lock);
     return fence.owns_lock() && state_->rightsEpoch.load(std::memory_order_acquire) == admittedEpoch_ &&
         (state_->loadRights() & kWrite) != 0u && authorizeWriteCommit(*target_, action);
@@ -1253,17 +1278,23 @@ void AccessController::Impl::drainDirty() {
   }
 }
 
+void AccessController::Impl::collectClientsLocked(std::vector<std::shared_ptr<ChannelState>>& live) {
+  // baseMutex excludes new registrations. Reserve before locking any weak
+  // reference so a final ChannelState destructor never runs under baseMutex.
+  live.reserve(activeClients.load());
+  for (const auto& entry : members) entry.second->appendClients(live);
+}
+
 void AccessController::Impl::recomputeAllClients() {
-  std::vector<std::shared_ptr<AccessMember>> currentMembers;
+  std::vector<std::shared_ptr<ChannelState>> live;
   {
+    std::lock_guard<std::mutex> access(baseMutex);
     std::lock_guard<std::mutex> guard(mutex);
-    currentMembers.reserve(members.size());
-    for (const auto& entry : members) currentMembers.push_back(entry.second);
+    collectClientsLocked(live);
     dirty.clear();
+    recomputeNeeded = false;
   }
-  for (const auto& member : currentMembers) {
-    for (const auto& state : member->liveClients()) state->recompute();
-  }
+  for (const auto& state : live) state->recompute();
 }
 
 void AccessController::Impl::recordDenied(const ChannelState& state,
@@ -1311,10 +1342,14 @@ AccessController::AccessController(AccessConfig config, HostResolver resolver)
     : impl_(std::make_shared<Impl>(std::move(config), std::move(resolver))) {}
 
 AccessController::~AccessController() {
+  if (impl_->cancelLookup) impl_->cancelLookup->store(true);
   try { clearBindings(); }
   catch (const std::exception& ex) {
     std::fprintf(stderr, "[redis-pvxs-ioc] access endpoint cleanup failed: %s\n", ex.what());
   }
+  // Channels can outlive the controller. Join the remaining system lookup
+  // here, outside all locks, instead of on a transport thread at final release.
+  if (impl_->resolving.valid()) impl_->resolving.wait();
 }
 
 struct AccessController::PreparedConfiguration {
@@ -1353,7 +1388,8 @@ bool AccessController::activateConfiguration(const std::shared_ptr<PreparedConfi
   if (!impl_->install(prepared->policy, error, impl_->generation + 1u)) return false;
   prepared->activated = true;
   // Everything after the library's successful activation is a prepared swap.
-  // Client revocation is deferred until the complete endpoint set is published.
+  // Base callbacks have revoked changed grants. Reconnect affected channels
+  // only after the complete endpoint set is published.
   {
     std::lock_guard<std::mutex> guard(impl_->mutex);
     std::swap(impl_->config, prepared->config);
@@ -1439,19 +1475,30 @@ bool AccessController::Impl::install(const PolicyPtr& policy, std::string& error
                                      std::optional<uint64_t> newGeneration) {
   const auto previous = active;
   const bool changed = !previous || previous->effective != policy->effective;
+  std::vector<std::shared_ptr<ChannelState>> live;
   {
+    // Keep admissions and dispatch checks on one side of the policy change.
+    // Transport commits use try_lock and never wait on policy activation.
+    std::unique_lock<std::shared_mutex> writes(writeGate, std::defer_lock);
+    if (changed) writes.lock();
     std::lock_guard<std::mutex> access(baseMutex);
     if (changed) {
+      {
+        std::lock_guard<std::mutex> guard(mutex);
+        collectClientsLocked(live);
+      }
       asCheckClientIP = 1;
       const auto status = asInitMem(policy->effective.c_str(), nullptr);
       if (status != 0) {
         error = std::string("ACF parse failed: ") + errSymMsg(status);
         return false;
       }
+      for (const auto& state : live) state->refreshAuditLocked(*policy);
     }
     std::lock_guard<std::mutex> guard(mutex);
     active = policy;
     if (newGeneration) {
+      if (cancelLookup) cancelLookup->store(true);
       generation = *newGeneration;
       ++revision;
       nextLookup = std::chrono::steady_clock::now() + kHagInterval;
@@ -1473,7 +1520,8 @@ void AccessController::Impl::refreshHosts(std::chrono::steady_clock::time_point 
     if (resolving.valid()) {
       if (resolving.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return;
       const auto updated = resolving.get();
-      if (resolvingRevision != revision) return;
+      cancelLookup.reset();
+      if (!updated || resolvingRevision != revision) return;
       nextLookup = now + kHagInterval;
       const bool changed = active->hosts != updated->hosts;
       std::string error;
@@ -1489,7 +1537,8 @@ void AccessController::Impl::refreshHosts(std::chrono::steady_clock::time_point 
       resolvingRevision = revision;
       // One outstanding worker owns immutable inputs only. Future destruction
       // joins the worker. Only pump() can publish its result.
-      resolving = std::async(std::launch::async, resolvePolicy, active->source, resolver);
+      cancelLookup = std::make_shared<std::atomic<bool>>(false);
+      resolving = std::async(std::launch::async, resolvePolicy, active->source, resolver, cancelLookup);
     }
   } catch (const std::exception& ex) {
     nextLookup = now + kHagInterval;
@@ -1657,6 +1706,7 @@ std::shared_ptr<AccessController::PreparedBindings> AccessController::prepareBin
       const auto owner = weak.lock();
       if (!owner) { channel->close(); return {}; }
       auto state = std::make_shared<ChannelState>(*owner, prepared, name, *channel->credentials());
+      if (state->users.empty()) { channel->close(); return {}; }
       state->initialize();
       return std::make_unique<AuthorizedChannelControl>(std::move(channel), std::move(state));
     });

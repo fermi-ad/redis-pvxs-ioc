@@ -56,8 +56,9 @@ installed IOC, its credential files or an operator network for fault injection.
    SBOM against the reviewed source.
 3. Obtain successful **Native Redis/PVA validation**, **Validate redis-pvxs-ioc
    image** (on adlinux3), and **Publish redis-pvxs-ioc candidate image** runs on the
-   exact final main revision. PR merge refs, forks, failed matrix jobs, omitted
-   tests, stale rerun attempts and another revision are rejected.
+   exact final main revision. The verifier rejects PR merge refs, forks,
+   failed required jobs, omitted required tests, stale attempts and other
+   revisions. Linux arm64 remains informational.
 4. Dispatch **Qualify redis-pvxs-ioc candidate image** from that same main revision
    with those three numeric run IDs. The read-only workflow runs on adlinux3 and
    is bounded to 28 hours, including setup and the measured 24-hour soak. It
@@ -100,22 +101,73 @@ only, capabilities are dropped, and processes use the runner's non-root UID.
 
 ## Coverage and proof boundary
 
-| Gate | Actual retained evidence | Limits and review focus |
-| --- | --- | --- |
-| Final merged source | Candidate/qualification head SHA, main ancestry, exact VERSION from GitHub, pinned recursive source inventory and full SBOM/provenance/manifest hashes | Protected-main/code-owner review establishes acceptance of merged code and upstream dependency pins; attestations do not establish code review by themselves. |
-| Native Linux amd64 and minimal | Same-SHA native Linux amd64 job, successful configure/test/real RecCeiver steps, raw logs containing the expected passed runtime/image/discovery tests and integrations OFF | Linux arm64 is informational. Current forward qualification requires Linux amd64; published v0.9.0 evidence retains its original required macOS checks. |
-| Sanitizers and full feature | Successful x64 ASan/UBSan job with integrations ON, raw passed endpoint RPC, RPC hardening/recovery, ChannelFinder HTTP, source-health, imaging and discovery test evidence | `source_health_e2e` is the registered CTest name; `channelfinder_http_tests` is required for full-feature HTTP coverage. Required names are cross-checked against the actual candidate's CMake source, not only synthetic logs. Skipped optional features or omitted tests fail. |
-| Redis/PVA and discovery/catalog | Candidate smoke/access checks and native Redis/PVA test logs; real RecCeiver using its ChannelFinder processor in the existing in-memory client acceptance fixture | This reuses the accepted native receiver procedure; it does not claim a production ChannelFinder deployment was qualified. |
+Each required native matrix job uploads a log for its run, attempt and
+matrix entry. Qualification verifies the workflow run, source SHA and
+archive digest. It retains the extracted log in the evidence bundle.
+The workflow token cannot download the job log directly.
 
-Each required native matrix job uploads its bounded raw qualification log as an
-immutable, run/attempt/matrix-named artifact. Qualification authenticates that
-artifact's workflow run and source SHA, verifies its archive digest, and retains
-the extracted log in the proof bundle. It does not depend on the job-log download
-endpoint, which is unavailable to this repository's workflow installation token.
-| 600-frame imaging | Existing external C++ producer/PVA monitor validates all 1,244,160,000 pixels, ordered unique IDs and exact acquisition timestamps; zero gaps/duplicates; all 600 steady-clock send times | Exact 1920x1080 Mono8, nominal 10 fps, existing 90-second whole-run bound. Source cursors are ordering/acquisition metadata, not an independently measured producer clock. |
-| Capacity | Scalar 1k/10k Hz, 4096-element array 100/2500 Hz, 16-client fan-out 100/1000/5000 Hz; exact-content client reports with actual rate/latency/loss/coalescing/queue/RSS; imaging report; actual reload and 250 ms Redis-delay actions while capacity clients run | All six axes are required. Lossy exploratory points remain visible and never become lossless capacity claims. This is steady fan-out, not a connection-burst benchmark. |
-| 24-hour representative amd64 soak | Actual monotonic start/end, 30-second CPU/RSS/Docker/PVA/producer observations; exact source-cursor/content checks, continuing 100 Hz scalar + 4096-element array; every hour a full 600-frame transfer and 16-client 1000 Hz run; actual SIGHUP reload, backend delay and paused-Redis outage/recovery | Unobserved intervals over 45 seconds, unexplained write/probe/read failures, missing hourly work, non-progressing values, OOM/restarts, invalid readiness or resource-bound changes fail. The accepted rates apply to these workloads only. |
-| Qualified 0.9.0 rollback | Published non-prerelease release/tag/candidate provenance, saved compatible JSON/YAML and ACF bytes, both images' actual check-config exits, running binary/digest/platform/inspect evidence, actual exact PVA source content before candidate and after restore | Restores original saved bytes and recreates only the owned IOC. A version label, file hash without runtime content, or old image with new configuration is insufficient. |
+| Gate | Evidence to retain | Acceptance and limits |
+| --- | --- | --- |
+| Final merged source | Commit, version, main ancestry, recursive source inventory, patch manifest, SBOM, provenance and registry manifest hashes | The independent code owner reviews the combined changes and dependency pins. |
+| Native Linux amd64 | Same-commit build and CTest log with integrations OFF, shared and static Base checks, and the independent PVA reference peer | Linux arm64 remains informational. The macOS requirement applies only to historical evidence. |
+| Full build and sanitizers | Linux amd64 ASan/UBSan log with integrations ON and passing RPC, recovery, ChannelFinder HTTP, source health, imaging and discovery tests | The [verifier](../scripts/qualification_contract.py) checks required test names against CMake and the native logs. Omitted required tests fail. |
+| Redis, PVA and discovery | Candidate smoke and access logs, native Redis/PVA tests and actual RecCeiver with its ChannelFinder processor | The processor uses an in-memory test client. Production ChannelFinder remains outside this check. |
+| Startup | [Per-client results](../scripts/rc_burst.py) for 60 trials with fresh IOC, Redis and helper containers | Measure each arrival from publication. The verifier checks both samples, listener backlog 32 and zero new drops or overflows. |
+| Imaging | 600 Mono8 frames at 1920 × 1080, all 1,244,160,000 pixels, ordered unique IDs, acquisition timestamps and every send time | Require nominal 10 Hz, zero gaps or duplicates and a 90-second total bound. |
+| Capacity | Scalar at 1 and 10 kHz, 4,096-element arrays at 100 and 2,500 Hz, 16 clients at 100, 1,000 and 5,000 Hz, imaging, reload and 250 ms backend delay | Retain actual rates, latency, loss, coalescing, queue and RSS data for all six axes. Report any loss at exploratory rates. |
+| Continuous 24-hour run | Monotonic interval, 30-second CPU, RSS, readiness and data observations, 100 Hz scalar and 4,096-element array, hourly imaging and 16-client 1 kHz traffic, reload, delay and Redis outages | Reject observation gaps over 45 seconds, unexplained errors, stalled data, missing hourly work, unexpected restarts, out-of-memory events or changes to resource limits. |
+| XRM capture recovery | [Pulse observations and capture logs](../scripts/rc_xrm_recovery.py) for both disconnect cases in the first and last hours | Use separate candidate IOC and capture containers. Verify the complete new pulse, unchanged endpoint, sequence and actual retry delays. |
+| Stock rollback | Published v0.9.0 provenance, saved configuration and ACF, both configuration checks, image and binary identities, PVA data and denied administration PUT | Compare the baseline, candidate and restored service. Restore the saved bytes and recreate only the fixture IOC. |
+| ICM gateway rollback | [Gateway evidence](../scripts/rc_gateway_rollback.py) from the custom image, candidate and restored image | Compare the catalog, aliases, permitted reads and denied PUT. While BASE is down, require new APP data. After restart, require new BASE data. |
+
+### Consumer and installation checks
+
+Keep native simulation results separate from the timed image tests.
+The [consumer tests](../tests/rc_consumers_tests.cpp) exercise selected
+Allison scanner and invasive BCM Pi routes. Check command bytes, repeated
+requests, lost confirmation, alias rights and heartbeat loss and recovery.
+For [queued commands](../tests/dispatch_denial_audit_tests.cpp), verify
+revocation before dispatch and zero backend commands for the denied request.
+Review the [operator checks](operations.md#exercise-both-consumer-profiles)
+for independent read, write, RPC and administration permissions.
+
+The [scale tests](../tests/rc_scale_profiles.py) use synthetic data.
+`rc_scale_profiles` checks full catalogs offline. `rc_scale_e2e` checks
+two updates per sampled route in each reader mode on one private Redis
+server. These tests do not establish simultaneous full-load capacity.
+
+| Profile | Offline catalog | Loopback traffic |
+| --- | --- | --- |
+| NAT MCH | 9,234 PVs on four logical backends | First and last PV per backend, eight total |
+| Linac BPM | 3,452 synthetic PVs on 52 logical backends | 104 PVs in four groups of 13 backends |
+| ICM gateway | 37 local PVs, 2,699 mappings and seven aliases | Verify the full discovery catalog. Read all local PVs, seven forwarded names and their aliases. |
+| XRM waveform IOC | 229 independent waveforms | Check 16,383 int16 values per waveform with valid and invalid acquisition time. |
+
+Run [`keyspace_notification_recovery`](../tests/keyspace_notification_recovery.cpp)
+with a private Redis server. Interrupt notifications while data changes. Require fallback to
+blocking reads, continued delivery from retained stream IDs and recovery
+when notifications resume. Initial subscription counts alone cannot prove
+fallback.
+
+For the installation review, run the [offline checker](../scripts/rc_fleet.py)
+with a private manifest of sanitized original and proposed files.
+Use `matched` for verified inputs, `template` for substitutes and
+`unavailable` for missing files. Mark custom builds separately.
+
+```sh
+python3 scripts/rc_fleet.py --ioc ./build/redis-pvxs-ioc fleet.json
+```
+
+Classify each installation as compatible, requiring migration, custom or
+unverified. A nonzero exit requires review. A passing static comparison
+covers only the supplied files.
+Verify aliases, reflected methods, data and permissions separately.
+Keep site inputs and results in restricted storage. Record coverage gaps
+and the effect on support in
+[#144](https://github.com/fermi-ad/redis-pvxs-ioc/issues/144).
+An unexplained change to a supported interface blocks RC1.
+
+### Workload and timing limits
 
 The checked-in [qualification policy](qualification-policy.json) sets the
 RC1 workload and limits. It allows

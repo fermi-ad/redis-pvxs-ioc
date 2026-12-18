@@ -141,17 +141,15 @@ read-only PUT denial, identical snapshot/update timing rules, signed exact
 nanoseconds, epoch zero, backward time, unknown/invalid time, malformed metadata
 and payload retention, metadata staging and time-policy replacement isolation.
 
-The IOC pins merged adapter `69bf18ec403c21ce396759172b24a91506283155`,
-including the upstream source-recovery API changes. Native regressions do not
-qualify a stable release, the configured inspection traffic, capacity or the
-24-hour Linux soak. Repeat qualified image/capacity/soak gates against this
-merged adapter pin and the final candidate, with independent Instrumentation
-review. None of these continuity fixes establishes a root cause for the
-historical allocator/cache report.
-
-This revision includes immutable batch-admission metadata for recovery after
-ACL read rejection. Delayed scalar or NDArray callbacks cannot acknowledge a
-later read rejection. Final release qualification remains required.
+The [pinned RedisAdapter](submodule-remotes.md#required-sources) includes
+the source recovery API and immutable batch metadata. Delayed scalar or
+NDArray callbacks cannot acknowledge a later ACL read rejection.
+Measure inspection traffic and repeat the [capacity and 24-hour tests](qualification.md)
+on the final Linux amd64 image. Require independent Instrumentation review.
+These checks do not establish a cause for the
+[allocator report](https://github.com/fermi-ad/redis-pvxs-ioc/issues/24).
+See [open fault reports](roadmap-v1.0.md#open-fault-reports) for the
+limits of the development evidence.
 
 Use a private loopback Redis and identical immutable IOC image/source for each
 inspection comparison. Retain revision, adapter pin, image identity, Redis

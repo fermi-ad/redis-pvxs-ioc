@@ -64,8 +64,10 @@ the approved patch manifest in the image and release evidence.
    the new release unpublished. Retries verify existing published assets without
    replacing them, add only missing files, and never withdraw a published release.
    The evidence archive is reproducible across local extraction timestamps.
-7. Open and merge a post-release pin-sync PR updating every checked-in main-runtime
-   image example to `image:v${VERSION}@sha256:<digest>`.
+7. Only after publication of a new latest stable release, open a pull
+   request to update the runtime examples to `image:v${VERSION}@sha256:<digest>`.
+   Keep the demo and deployment examples on the approved stable digest
+   when publishing a prerelease.
 
 The RC binary must report `1.0.0-rc.1`. The final stable version requires its
 own source, version, reviewed policy and qualification. Do not relabel a

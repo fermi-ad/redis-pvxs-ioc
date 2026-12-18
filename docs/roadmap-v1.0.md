@@ -33,13 +33,10 @@ expansion require separate scope decisions. The
 2. Review focused changes and resolve conflicts on the integration branch.
    Demonstrate an allowed gateway read and a denied write using the official
    dependency pins. Verify clean builds with both default and optional features.
-3. Record the effect of outstanding investigations on the candidate in
+3. Review the [open fault reports](#open-fault-reports) and the
+   [profile evidence](qualification.md#consumer-and-installation-checks).
+   Record each release decision in
    [#144](https://github.com/fermi-ad/redis-pvxs-ioc/issues/144).
-   For [#4](https://github.com/fermi-ad/redis-pvxs-ioc/issues/4), retain alias
-   reads through repeated reloads. For
-   [#24](https://github.com/fermi-ad/redis-pvxs-ioc/issues/24), inspect sanitizer
-   results under repeated writes, reconnects and timestamp changes. Report
-   reproduction limits. Passing unrelated tests cannot close either report.
 4. Obtain independent Instrumentation code-owner approval of the combined
    [integration PR](https://github.com/fermi-ad/redis-pvxs-ioc/pull/147).
    Require Linux minimal, sanitizer and image checks. Merge to main with a
@@ -48,6 +45,25 @@ expansion require separate scope decisions. The
    [qualification](qualification.md). Retain the same image digest throughout.
    Verify rollback, artifact availability and
    [maintainer handoff](maintenance.md).
+
+## Open fault reports
+
+Two Linux amd64 development runs provide partial evidence. The runtime
+Docker build at `a29dcec` passed 60 of 60 CTests. The earlier ASan/UBSan
+build at `2c5f013` passed 59 of 59. The sanitizer result covers only that
+earlier revision. Neither run qualifies the final candidate.
+
+| Report | Development coverage | Remaining risk |
+| --- | --- | --- |
+| [#4, transient alias reads](https://github.com/fermi-ad/redis-pvxs-ioc/issues/4) | [Resource reloads](../tests/reload_resources_e2e.py) check a retained alias and a pending PUT across three changes. The original Linux test passed 30 additional repetitions on `a29dcec`. [Transaction tests](../tests/transaction_tests.cpp) check failed policy activation and a canonical monitor across alias replacement. | A follow-up test read the retained alias without retries during five unrelated alias changes per run. All ten runs passed against the same Linux binary. Sampling can miss a shorter interruption. |
+| [#24, allocator failure](https://github.com/fermi-ad/redis-pvxs-ioc/issues/24) | Separate tests exercise [repeated commands](../tests/rc_consumers_tests.cpp), [reconnection](../tests/source_health_pva_tests.cpp) and [timestamp changes](../tests/runtime_tests.cpp). | These tests do not reproduce the reported allocator failure or establish its cause. Review the combined workload and sanitizer output on the final source. |
+
+Keep both reports open. Hold the readiness decision until the release
+lead and independent reviewer record a disposition for each in
+[#144](https://github.com/fermi-ad/redis-pvxs-ioc/issues/144).
+Include the revision, workload, results, reproduction limits and reason
+for blocking or proceeding. A reproducible failure on a supported path
+blocks RC1. Passing the listed tests does not establish a fix.
 
 ## Readiness decision
 

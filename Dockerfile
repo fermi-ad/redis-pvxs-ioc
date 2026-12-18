@@ -14,8 +14,6 @@ COPY packaging/ubuntu.sources /etc/apt/sources.list.d/ubuntu.sources
 
 FROM pinned-base AS dependencies
 
-ARG REDIS_PVXS_IOC_VERSION=dev
-
 RUN apt-get update --error-on=any && apt-get install -y --no-install-recommends \
     build-essential \
     ca-certificates \
@@ -38,15 +36,8 @@ WORKDIR /opt/redis-pvxs-ioc
 
 # Build the heavy third-party deps (EPICS base + pvxs) from the submodule tree
 # FIRST, so that editing the IOC sources (src/, include/, proto/, CMakeLists)
-# does not invalidate these layers. Only VERSION + third_party are needed here.
-COPY VERSION ./
+# does not invalidate these layers. Only third_party is needed here.
 COPY third_party/ third_party/
-
-RUN VERSION_FROM_FILE="$(tr -d '\n' < VERSION)" && \
-    if [ "${REDIS_PVXS_IOC_VERSION}" != "dev" ] && [ "${REDIS_PVXS_IOC_VERSION}" != "${VERSION_FROM_FILE}" ]; then \
-      echo "REDIS_PVXS_IOC_VERSION (${REDIS_PVXS_IOC_VERSION}) must match VERSION (${VERSION_FROM_FILE})" >&2; \
-      exit 1; \
-    fi
 
 RUN test -d third_party/epics-base/modules/pvData
 RUN test -d third_party/pvxs/bundle/libevent
@@ -55,31 +46,41 @@ RUN make -C third_party/epics-base configure.install src.install -j"$(nproc)" &&
     make -C third_party/epics-base/modules libcom.install -j"$(nproc)"
 COPY patches/pvxs/ patches/pvxs/
 COPY scripts/apply-pvxs-patches.py scripts/apply-pvxs-patches.py
-RUN python3 scripts/apply-pvxs-patches.py third_party/pvxs
+RUN python3 scripts/apply-pvxs-patches.py third_party/pvxs && \
+    python3 scripts/apply-pvxs-patches.py --check third_party/pvxs
 RUN printf 'EPICS_BASE=%s/third_party/epics-base\n' "$(pwd)" > third_party/pvxs/configure/RELEASE.local
 RUN make -C third_party/pvxs/bundle libevent
 RUN make -C third_party/pvxs configure.install setup.install src.install tools.install -j"$(nproc)"
 
 FROM dependencies AS builder
 
-ARG REDIS_PVXS_IOC_REVISION=unknown
-
 # Now the IOC sources (this COPY merges over third_party without disturbing the
 # built artifacts created by the RUN layers above).
 COPY . .
 # The source overlay includes the pristine pinned submodule files. Restore the
 # exact project extension while preserving the compiled dependency artifacts.
-RUN python3 scripts/apply-pvxs-patches.py third_party/pvxs
+RUN python3 scripts/apply-pvxs-patches.py third_party/pvxs && \
+    python3 scripts/apply-pvxs-patches.py --check third_party/pvxs
 
 # These extension tests require only Base libCom, matching the production
 # dependency build. They exercise cancellation, status and native wire state.
 RUN make -C third_party/pvxs/test/proxy -j4 && \
-    make -C third_party/pvxs/test/proxy runtests
+    make -C third_party/pvxs/test/proxy PROVE_FAILURE=false runtests
 # Qualify the wire extensions against the stock implementations already pinned
 # in Base. The reference peer remains in the builder and is not a runtime dep.
 RUN python3 tests/build_pva_native_reference.py \
     --source-base third_party/epics-base --built-base third_party/epics-base \
     --build-dir /tmp/pva-native-reference --jobs 4
+
+# Build metadata must not invalidate package installation or dependency builds.
+ARG REDIS_PVXS_IOC_VERSION=dev
+RUN VERSION_FROM_FILE="$(tr -d '\n' < VERSION)" && \
+    if [ "${REDIS_PVXS_IOC_VERSION}" != "dev" ] && [ "${REDIS_PVXS_IOC_VERSION}" != "${VERSION_FROM_FILE}" ]; then \
+      echo "REDIS_PVXS_IOC_VERSION (${REDIS_PVXS_IOC_VERSION}) must match VERSION (${VERSION_FROM_FILE})" >&2; \
+      exit 1; \
+    fi
+
+ARG REDIS_PVXS_IOC_REVISION=unknown
 RUN cmake -S . -B build \
     -D CMAKE_BUILD_TYPE=RelWithDebInfo \
     -D REDIS_PVXS_IOC_BUILD_TESTS=ON \
@@ -111,10 +112,6 @@ RUN mkdir -p /opt/notices/third-party && \
 
 FROM pinned-base
 
-ARG REDIS_PVXS_IOC_VERSION=dev
-ARG REDIS_PVXS_IOC_REVISION=unknown
-ARG REDIS_PVXS_IOC_SOURCE=https://github.com/fermi-ad/redis-pvxs-ioc
-
 RUN apt-get update --error-on=any && apt-get install -y --no-install-recommends \
     ca-certificates \
     iproute2 \
@@ -131,16 +128,11 @@ RUN apt-get update --error-on=any && apt-get install -y --no-install-recommends 
 
 WORKDIR /opt/redis-pvxs-ioc
 
-LABEL org.opencontainers.image.title="redis-pvxs-ioc" \
-      org.opencontainers.image.version="${REDIS_PVXS_IOC_VERSION}" \
-      org.opencontainers.image.revision="${REDIS_PVXS_IOC_REVISION}" \
-      org.opencontainers.image.source="${REDIS_PVXS_IOC_SOURCE}" \
-      org.opencontainers.image.licenses="BSD-3-Clause"
-
 COPY --from=builder /opt/runtime /opt/redis-pvxs-ioc
 COPY demo/config.yaml /etc/redis-pvxs-ioc/config.yaml
 COPY scripts/container-entrypoint.sh /opt/redis-pvxs-ioc/bin/container-entrypoint.sh
 COPY LICENSE NOTICE THIRD_PARTY_NOTICES.md /usr/share/doc/redis-pvxs-ioc/
+COPY --from=builder /opt/redis-pvxs-ioc/patches/pvxs/manifest.json /usr/share/doc/redis-pvxs-ioc/pvxs-manifest.json
 COPY --from=builder /opt/notices/ /usr/share/doc/redis-pvxs-ioc/
 
 RUN dpkg-query -W -f '${binary:Package}\t${Version}\t${Architecture}\n' | \
@@ -151,6 +143,16 @@ RUN chmod +x /opt/redis-pvxs-ioc/bin/container-entrypoint.sh
 RUN groupadd --gid 10001 ioc && \
     useradd --uid 10001 --gid 10001 --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin ioc && \
     install -d -o 10001 -g 10001 -m 0755 /var/lib/redis-pvxs-ioc /run/xrm-proxy
+
+# Labels change image metadata without invalidating filesystem layers.
+ARG REDIS_PVXS_IOC_VERSION=dev
+ARG REDIS_PVXS_IOC_REVISION=unknown
+ARG REDIS_PVXS_IOC_SOURCE=https://github.com/fermi-ad/redis-pvxs-ioc
+LABEL org.opencontainers.image.title="redis-pvxs-ioc" \
+      org.opencontainers.image.version="${REDIS_PVXS_IOC_VERSION}" \
+      org.opencontainers.image.revision="${REDIS_PVXS_IOC_REVISION}" \
+      org.opencontainers.image.source="${REDIS_PVXS_IOC_SOURCE}" \
+      org.opencontainers.image.licenses="BSD-3-Clause"
 
 ENV PATH=/opt/redis-pvxs-ioc/bin/pvxs:/opt/redis-pvxs-ioc/bin/epics-base:$PATH
 ENV LD_LIBRARY_PATH=/opt/redis-pvxs-ioc/lib/epics-base:/opt/redis-pvxs-ioc/lib/pvxs:/opt/redis-pvxs-ioc/lib/libevent

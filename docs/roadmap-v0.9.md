@@ -139,7 +139,7 @@ an identified deployment and demonstrated value before adding release gates.
 | [ ] | Transport identity/security (#47) | Qualify SecurePVA/certificates, Redis TLS and authenticated gRPC; publish supported trust and migration models |
 | [ ] | Timestamp/order and causal command evolution (#24) | Explicit opt-in wire contracts separating acquisition timestamps from Redis ordering and supporting producer command correlation |
 | [ ] | Compatibility/maintenance contract | Supported platform/dependency matrix, schema evolution, security-fix policy and maintainer handoff |
-| [ ] | RC qualification | Full suite/rollback, seven-day representative soak, release-blocker resolution and v1.0.0-rc.1 evidence package |
+| [ ] | RC qualification | See the [RC1 policy](qualification.md) for the 24-hour workload, mandatory timing limits, rollback and evidence |
 
 Additional normative types (#17–#21) need an identified consumer and acceptance
 criteria. Conventional IOC hosting, support-module expansion and a CA facade

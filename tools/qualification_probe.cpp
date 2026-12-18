@@ -1,6 +1,7 @@
 // A bounded independent PVA observation; the Python collector verifies each
 // returned acquisition cursor against the corresponding private Redis entry.
 #include <pvxs/client.h>
+#include <chrono>
 #include <cstdint>
 #include <iostream>
 #include <stdexcept>
@@ -27,13 +28,16 @@ std::string quote(const std::string& value) {
 
 int main(int argc, char** argv) {
   try {
-    require(argc == 2 || (argc == 3 && std::string(argv[2]) == "--legacy"), "usage: qualification_probe ADDRESS [--legacy]");
-    const bool legacy = argc == 3;
+    const bool legacy = argc >= 3 && std::string(argv[2]) == "--legacy";
+    const bool checkAccess = argc >= 3 && std::string(argv[argc - 1]) == "--check-access";
+    require(argc == 2 + legacy + checkAccess, "usage: qualification_probe ADDRESS [--legacy] [--check-access]");
     pvxs::client::Config config;
     config.autoAddrList = false; config.addressList = {argv[1]};
     auto client = config.build();
     const auto get = [&](const std::string& name) { return client.get(name).exec()->wait(2.0); };
     const auto scalar = get("Q:scalar"), alias = get("Q:alias"), array = get("Q:array");
+    const auto received = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
     require(scalar["value"].type() == pvxs::TypeCode::UInt32 && alias["value"].type() == pvxs::TypeCode::UInt32
             && array["value"].type() == pvxs::TypeCode::UInt32A, "wrong primitive PVA type");
     const auto data = array["value"].as<pvxs::shared_array<const uint32_t>>();
@@ -67,7 +71,19 @@ int main(int argc, char** argv) {
         if (std::string(field) == "retentionGaps") gaps = total;
       }
     }
+    std::string denied;
+    if (checkAccess) {
+      const std::string name = "SYS:qualification:config:reload";
+      try {
+        client.put(name).set("value", int64_t(1)).exec()->wait(2.0);
+      } catch (const pvxs::client::RemoteError& ex) {
+        if (std::string(ex.what()).find("access denied") == std::string::npos) throw;
+        denied = name;
+      }
+      require(!denied.empty(), "administrative write was not denied");
+    }
     std::cout << "{\"scalar\":" << a << ",\"alias\":" << b << ",\"array\":" << data[0]
+              << ",\"pva_received_mono_ns\":" << received << ",\"denied_put\":" << quote(denied)
               << ",\"array_elements\":4096,\"array_exact\":true,\"scalar_time_ns\":" << timestamp(scalar)
               << ",\"alias_time_ns\":" << timestamp(alias) << ",\"array_time_ns\":" << timestamp(array)
               << ",\"scalar_alarm\":" << scalar["alarm.severity"].as<int32_t>()

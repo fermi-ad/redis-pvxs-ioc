@@ -1,7 +1,9 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <set>
 #include <string>
@@ -17,6 +19,7 @@ namespace redis_pvxs_ioc {
 struct AccessStatus {
   bool enabled = false;
   uint64_t generation = 0;
+  uint64_t hagRefreshes = 0, hagChanges = 0;
   uint64_t activeClients = 0;
   uint64_t deniedReads = 0;
   uint64_t deniedWrites = 0;
@@ -34,6 +37,10 @@ struct AccessStatus {
 class AccessController : public std::enable_shared_from_this<AccessController> {
 public:
   explicit AccessController(AccessConfig config);
+  // Return one dotted IPv4 address, or an empty string on lookup failure.
+  // A background refresh can overlap a configuration load.
+  using HostResolver = std::function<std::string(const std::string&)>;
+  AccessController(AccessConfig config, HostResolver resolver);
   ~AccessController();
 
   AccessController(const AccessController&) = delete;
@@ -57,7 +64,7 @@ public:
   void clearBindings();
   bool reload(const std::string& trigger, std::string& error);
   void requestReload(const std::string& trigger);
-  void pump();
+  void pump(std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now());
 
   void addPV(const std::string& name,
              const pvxs::server::SharedPV& pv,

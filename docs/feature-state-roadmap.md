@@ -1,9 +1,17 @@
 # Feature State and Roadmap
 
-`redis-pvxs-ioc` is a released, standalone PVAccess service with a YAML definition
-plane and Redis value plane. This document separates current behavior from tracked
-future work. The ordered [path to v0.9.0 and v1.0 RC](roadmap-v0.9.md)
-is the release checklist and maps each review finding to an outcome.
+The [RC1 checklist](roadmap-v1.0.md) describes the scope under review.
+The [0.9 roadmap](roadmap-v0.9.md) preserves the historical release plan.
+
+## In the 1.0 candidate
+
+- Use optional keyspace notifications with blocking fallback.
+- Serve native PVA gateway operations and aliases with access checks.
+- Discover the XRM inventory, capture the sixteen-channel ES profile and
+  process Redis data with separate workers.
+- Declare source time explicitly for supported arrays.
+
+These capabilities require [qualification](qualification.md) before release.
 
 ## Supported now
 
@@ -47,11 +55,8 @@ is the release checklist and maps each review finding to an outcome.
 ### Configuration and reliability
 
 - [#2: Version the config schema and define compatibility rules](https://github.com/fermi-ad/redis-pvxs-ioc/issues/2)
-- [#3: Add config diff/report and reload observability](https://github.com/fermi-ad/redis-pvxs-ioc/issues/3)
-- [#4: Harden backend outage and invalid reload behavior](https://github.com/fermi-ad/redis-pvxs-ioc/issues/4)
+- [#4: Investigate transient alias reads on reload](https://github.com/fermi-ad/redis-pvxs-ioc/issues/4)
 - [#15: Add a Redis-backed definition source and full settings path](https://github.com/fermi-ad/redis-pvxs-ioc/issues/15)
-- [#66: Reserve the complete always-on admin PV namespace](https://github.com/fermi-ad/redis-pvxs-ioc/issues/66)
-- [#67: Always refresh user-supplied tag images in smoke tests](https://github.com/fermi-ad/redis-pvxs-ioc/issues/67)
 
 The Redis definition path must preserve generation staging: validate the full next
 definition set before cutover and leave the active generation untouched on error.
@@ -83,7 +88,7 @@ and keeping checked-in image examples synchronized with immutable release digest
 
 ## Expected public-interface evolution
 
-Future work may introduce a versioned definition schema, new normative PVA types,
+The current schema is version 1. Future work may introduce new normative PVA types
 and Redis-backed definitions. Native ASG assignment already exists. None of these should silently reinterpret an existing YAML
 contract or change the meaning of current `NTScalar`/`NTScalarArray` PVs.
 

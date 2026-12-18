@@ -8,5 +8,5 @@ WORKDIR /opt/redis-pvxs-ioc
 COPY scripts/qualification-timings.patch /tmp/qualification-timings.patch
 RUN git apply --check /tmp/qualification-timings.patch && \
     git apply /tmp/qualification-timings.patch && \
-    cmake --build build --target ndarray_transfer stream_capacity qualification_probe -j4 && \
+    cmake --build build --target ndarray_transfer stream_capacity qualification_probe startup_burst xrm_capture_pva_probe -j4 && \
     test -x /usr/bin/python3

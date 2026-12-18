@@ -14,9 +14,15 @@ import stat
 import tarfile
 import zipfile
 
+from release_provenance import source_endpoints, validate_source_inputs
+
 REPOSITORY = "fermi-ad/redis-pvxs-ioc"
 SOURCE = "https://github.com/" + REPOSITORY
 IMAGE_REPOSITORY = "adregistry.fnal.gov/instrumentation/redis-pvxs-ioc"
+RC1 = "1.0.0-rc.1"
+ROLLBACK = {"0.9.0": "0.8.2", RC1: "0.9.0"}
+BASELINE_REVISION = "869c076f9851a2eb58e63a9d16c8db3cec4e0524"
+BASELINE_DIGEST = "sha256:79ecf695a4096523d6396988c669dbef0c35eed8c178b348c4ce518da1209a43"
 CHECKS = {"full-feature", "minimal", "sanitizers", "redis-pva",
           "discovery-catalog", "rpc-http", "imaging-600-frames", "capacity", "rollback"}
 CANDIDATE_CHECKS = {"image", "smoke", "access", "sbom", "provenance", "source-inputs"}
@@ -29,7 +35,18 @@ HASH = re.compile(r"[0-9a-f]{64}")
 CONTAINER_ID = re.compile(r"[0-9a-f]{64}")
 NATIVE_TESTS = {"config_tests", "access_runtime_tests", "source_health_e2e", "ndarray_transfer_e2e", "discovery_e2e"}
 FULL_TESTS = {"endpoint_rpc_e2e", "rpc_hardening_e2e", "rpc_recovery_e2e", "channelfinder_http_tests"}
+RC_TESTS = {"base_access_link", "pvxs_patch_tests", "xrm_demux_tests", "xrm_capture_tests", "xrm_event_tests",
+            "xrm_event_demux_tests", "xrm_demux_redis_tests", "xrm_proxy_cli_tests",
+            "xrm_capture_integration", "xrm_proxy_integration", "gateway_pva_tests", "gateway_app_tests",
+            "rc_consumers_tests", "rc_scale_profiles", "rc_scale_e2e", "rc_burst_e2e", "rc_xrm_recovery_e2e",
+            "qualification_probe_e2e", "qualification_config_tests", "config_cli_tests", "secret_files_e2e",
+            "operation_queue_tests", "operation_runtime_tests", "dispatch_denial_audit_tests", "access_control_tests",
+            "model_tests", "runtime_tests", "reload_monitor_tests", "registry_runtime_tests", "transaction_tests",
+            "reload_resources_e2e", "source_health_tests", "source_time_tests"}
+KEYSPACE_TESTS = {"keyspace_notification_recovery", "runtime_tests_keyspace", "reload_monitor_tests_keyspace",
+                  "ntndarray_runtime_tests_keyspace", "source_health_tests_keyspace"}
 NATIVE_EVIDENCE = {
+    "native (macos-14, none)": "macos-minimal",
     "native (ubuntu-24.04, none)": "linux-minimal",
     "native (ubuntu-24.04, address,undefined)": "linux-sanitizer",
 }
@@ -38,6 +55,21 @@ NATIVE_EVIDENCE = {
 def require(condition, message):
     if not condition:
         raise ValueError(message)
+
+
+def rollback_version(version):
+    require(version in ROLLBACK, "qualification supports only exact versions 0.9.0 and " + RC1)
+    return ROLLBACK[version]
+
+
+def required_checks(version, revision=None):
+    rollback_version(version)
+    if version == RC1:
+        return CHECKS | {"redis-recovery", "startup-burst", "xrm-recovery", "xrm-repeated-recovery",
+                         "keyspace", "native-gateway", "consumer-profiles", "scale-profiles", "rollback-access",
+                         "gateway-rollback"}
+    # The published 0.9.0 proof included a third, macOS, matrix job.
+    return CHECKS | {"native-macos"} if revision == BASELINE_REVISION else CHECKS
 
 
 def integer(value, name, minimum=0, maximum=2**63 - 1):
@@ -179,7 +211,7 @@ def validate_run(info, revision, workflow, dispatch_only=False, active=False, *,
     if published_baseline:
         require(workflow == "candidate-image.yml" and dispatch_only and not active,
                 "published baseline run validation is candidate-only")
-    # The published v0.8.2 release binds its exact candidate run to an immutable
+    # A published release binds its exact candidate run to an immutable
     # tag, asset checksums and source revision. Only that rollback path may use
     # its historical release branch; all current release evidence remains main-only.
     branch = info.get("head_branch")
@@ -260,18 +292,28 @@ def stable_jobs(payload):
     return dict(total_count=payload.get("total_count"), jobs=sorted(jobs, key=lambda job: (job["id"] or 0, job["name"] or "")))
 
 
-def validate_ci(directory, proof, revision, api):
+def validate_ci(directory, proof, revision, api, version):
     import base64
     cmake = api(f"repos/{REPOSITORY}/contents/CMakeLists.txt?ref={revision}")
     require(cmake.get("encoding") == "base64", "missing same-source CMake CI contract")
-    registered = set(re.findall(r"add_test\(NAME\s+([A-Za-z0-9_]+)", base64.b64decode(cmake["content"]).decode()))
-    require((NATIVE_TESTS | FULL_TESTS).issubset(registered), "required CTest names are absent from actual candidate CMake source")
+    cmake_source = base64.b64decode(cmake["content"]).decode()
+    registered = set(re.findall(r"add_test\(NAME\s+([A-Za-z0-9_]+)", cmake_source))
+    required = NATIVE_TESTS | FULL_TESTS
+    if version == RC1:
+        required |= RC_TESTS | KEYSPACE_TESTS | {"pva_native_reference_e2e"}
+        for loop in re.findall(r"foreach\(_reader_test\s+([\w\s]+)\)(.*?)endforeach\(", cmake_source, re.S):
+            if "add_test(NAME ${_reader_test}_keyspace " in loop[1]:
+                registered.update(name + "_keyspace" for name in loop[0].split())
+    require(required.issubset(registered), "required CTest names are absent from actual candidate CMake source")
     native = api(f"repos/{REPOSITORY}/contents/.github/workflows/native.yml?ref={revision}")
     require(native.get("encoding") == "base64", "missing same-source native workflow contract")
     workflow_source = base64.b64decode(native["content"]).decode()
     require(all(text in workflow_source for text in ("ctest --test-dir build --output-on-failure", "address,undefined",
         "REDIS_PVXS_IOC_ENABLE_GRPC", "REDIS_PVXS_IOC_ENABLE_CHANNELFINDER", "Test with real RecCeiver and its ChannelFinder processor")),
         "actual native workflow does not implement required CI contract")
+    if version == RC1:
+        require(all(text in workflow_source for text in ("apply-pvxs-patches.py --check", "build_pva_native_reference.py",
+                "PVA_NATIVE_REFERENCE_EXECUTABLE", "native-qualification.log")), "RC native workflow lacks patch or peer checks")
     for kind, workflow in (("native", "native.yml"), ("image", "ci-image.yml")):
         retained = read(directory, proof[kind]["run"])
         run_info = authenticated_run(retained, api, revision, workflow)
@@ -286,11 +328,16 @@ def validate_ci(directory, proof, revision, api):
             require(len(selected) == 1, "missing release-equivalent image CI")
             successful_steps(selected[0], ["Build validation image", "Validate image metadata", "Validate runtime image",
                                            "Validate isolated Redis/PVA and access behavior"])
+            if version == RC1:
+                successful_steps(selected[0], ["Validate runtime identity and secret mounts", "Retain isolated image test evidence"])
         else:
             # GitHub's job labels are runs-on selectors, not necessarily the
             # automatic OS/architecture labels of self-hosted runners.
-            for job_name, labels in (("native (ubuntu-24.04, none)", {"ubuntu-24.04"}),
-                                     ("native (ubuntu-24.04, address,undefined)", {"ubuntu-24.04"})):
+            matrix = [("native (ubuntu-24.04, none)", {"ubuntu-24.04"}),
+                      ("native (ubuntu-24.04, address,undefined)", {"ubuntu-24.04"})]
+            if "native-macos" in required_checks(version, revision):
+                matrix.append(("native (macos-14, none)", {"macos-14"}))
+            for job_name, labels in matrix:
                 selected = [j for j in jobs["jobs"] if j.get("name") == job_name and labels.issubset(j.get("labels", []))]
                 require(len(selected) == 1, "missing native/minimal/sanitizer CI matrix job: " + job_name)
                 successful_steps(selected[0], ["Configure and build service", "Test native runtime and access control",
@@ -311,6 +358,13 @@ def validate_ci(directory, proof, revision, api):
                         "invalid native qualification artifact digest")
                 log = evidence_path(directory, proof[kind].get("logs", {}).get(job_name, "")).read_text()
                 tests = NATIVE_TESTS
+                if version == RC1:
+                    successful_steps(selected[0], ["Build pinned EPICS dependencies"])
+                    tests = tests | RC_TESTS | KEYSPACE_TESTS
+                    if "address,undefined" not in job_name:
+                        successful_steps(selected[0], ["Build stock PVA qualification peer from pinned modules"])
+                        tests = tests | {"pva_native_reference_e2e"}
+                        require(re.search(r"SANITIZERS:\s+none\b", log), "minimal/native CI has incorrect sanitizer flags")
                 if "address,undefined" in job_name:
                     tests = tests | FULL_TESTS
                     require(re.search(r"INTEGRATIONS:\s+ON", log) and re.search(r"SANITIZERS:\s+address,undefined", log),
@@ -324,8 +378,17 @@ def validate_ci(directory, proof, revision, api):
 
 
 def validate_policy(policy):
-    require(type(policy.get("schema")) is int and policy.get("schema") == 1 and policy.get("version") == "0.9.0"
-            and policy.get("profile") == "scalar-array-imaging-fanout-v1", "unsupported qualification policy")
+    version = policy.get("version")
+    baseline = rollback_version(version)
+    profile = "scalar-array-imaging-fanout-xrm-v1" if version == RC1 else "scalar-array-imaging-fanout-v1"
+    require(type(policy.get("schema")) is int and policy.get("schema") == 1
+            and policy.get("profile") == profile, "unsupported qualification policy")
+    if version == RC1:
+        import rc_timing
+        rc_timing.validate_policy(policy)
+        require(policy.get("rollback_version") == baseline and policy.get("rollback_revision") == BASELINE_REVISION
+                and policy.get("rollback_digest") == BASELINE_DIGEST, "incorrect published rollback policy")
+        require(policy.get("soak_max_rss_growth_bytes") == 64 * 1024**2, "incorrect RC RSS growth limit")
     # The exact source policy is reviewed with the protected-main changes.
     # Workflow dispatch cannot change its acceptance limits or assert approval.
     require(isinstance(policy.get("pacing_rationale"), str) and len(policy["pacing_rationale"]) >= 20,
@@ -465,12 +528,39 @@ def validate_probe(probe, legacy=False, ready=True):
             require(probe.get("ready") is True, "candidate required sources are not ready")
 
 
+def validate_redis_recovery(event, policy):
+    """Accept only source-matched samples generated after Docker resumed Redis."""
+    restored = event["operation_end_mono_ns"]
+    # Service can resume anywhere inside the unpause call. Bound latency from
+    # its start and require fresh production after it has returned.
+    unpause = integer(event.get("unpause_start_mono_ns"), "Redis unpause start", event["operation_start_mono_ns"], restored)
+    boundary = event.get("producer_restored", {})
+    checkpoint = integer(boundary.get("last_attempt_mono_ns"), "post-restore Redis production", restored + 1)
+    observed = integer(boundary.get("mono_ns"), "post-restore producer checkpoint", checkpoint)
+    during = integer(event["producer_during"].get("value"), "outage sequence", 1)
+    sequence = integer(boundary.get("value"), "post-restore sequence", during + 1)
+    require(sequence == integer(boundary.get("accepted"), "post-restore accepted", 1)
+            + integer(boundary.get("failed"), "post-restore failed"), "invalid post-restore producer counters")
+    sample = event["after"]
+    received = integer(sample.get("pva_received_mono_ns"), "Redis recovery PVA receipt", observed + 1, event["end_mono_ns"])
+    require(received - unpause <= policy["timing"]["redis_seconds"] * 10**9, "Redis recovery exceeded the 20 second limit")
+    # The producer assigns each Redis cursor from CLOCK_REALTIME. Check that
+    # acquisition identity as well as the monotonic sequence and deadline.
+    restored_utc = integer(event.get("restored_utc_ns"), "Redis restoration UTC", 1)
+    require(all(sample[name] > sequence and sample[name + "_time_ns"] > restored_utc
+                for name in ("scalar", "alias", "array")),
+            "Redis recovery did not deliver fresh post-restore data")
+
+
 def validate_soak(directory, item, identity, policy, run_info):
     manifest = read(directory, item["manifest"])
     for key in ("revision", "image", "run_id", "run_attempt", "scope"):
         require(manifest.get(key) == identity[key], "soak identity mismatch")
     require(manifest.get("platform") == "linux/amd64" and manifest.get("completed") is True,
             "incomplete/non-amd64 soak")
+    rc = identity["version"] == RC1
+    if rc:
+        require(re.fullmatch(r"sha256:[0-9a-f]{64}", manifest.get("image_id", "")), "missing candidate image ID")
     start = integer(manifest.get("start_mono_ns"), "soak monotonic start", 1)
     end = integer(manifest.get("end_mono_ns"), "soak monotonic end", start + 86400 * 10**9)
     seconds = (end - start) / 1e9
@@ -489,6 +579,12 @@ def validate_soak(directory, item, identity, policy, run_info):
     require(manifest.get("config_sha256") == digest(evidence_path(directory, item["config"]))
             and config.get("redis", {}).get("reader_probe_ms", 1000) == 1000,
             "soak configuration/polling policy mismatch")
+    if rc:
+        require(config.get("redis_backends") == dict(soak=dict(host="redis", port=6379, base_key="soak", reader_probe_ms=1000))
+                and {pv["name"] for pv in config["pvs"]} == {"scalar", "array"}
+                and all(pv.get("source_health") == dict(required=True, stale_after_ms=2000)
+                        and pv.get("read") == dict(backend="soak", key=pv["name"]) for pv in config["pvs"]),
+                "RC soak lacks required monitored sources on the private Redis backend")
     for name in ("ioc_container", "redis_container", "tools_container"):
         require(CONTAINER_ID.fullmatch(manifest.get(name, "")), "missing owned container ID")
     require(len({manifest[n] for n in ("ioc_container", "redis_container", "tools_container")}) == 3,
@@ -525,9 +621,19 @@ def validate_soak(directory, item, identity, policy, run_info):
             integer(event.get("operation_end_mono_ns"), "fault operation end", op_start + 1, b)
             for phase in ("before", "during", "after"):
                 require(isinstance(event.get("producer_" + phase), dict), "fault lacks producer boundary evidence")
+        if rc and event["kind"] == "outage":
+            require(event["container"] == manifest["redis_container"] and event["action"] == "docker-pause",
+                    "outage must pause the private Redis backend")
+            validate_redis_recovery(event, policy)
         events[event["id"]] = event
     require({e["kind"] for e in events.values()} == {"reload", "backend-delay", "outage"},
             "soak lacks actual reload/delay/outage injection")
+    if rc:
+        for hour in (0, 23):
+            window = start + hour * 3600 * 10**9
+            require(any(e["kind"] == "outage" and window <= e["start_mono_ns"]
+                        and e["end_mono_ns"] <= window + 3600 * 10**9 for e in events.values()),
+                    "missing early or late Redis outage")
     failures = []
     producer_events = evidence_path(directory, item["producer_events"])
     ledger = [parse_json(line) for line in producer_events.read_bytes().splitlines()]
@@ -556,6 +662,8 @@ def validate_soak(directory, item, identity, policy, run_info):
         if event["kind"] != "reload":
             for phase in ("before", "during", "after"):
                 producer_boundary(event["producer_" + phase])
+            if rc and event["kind"] == "outage":
+                producer_boundary(event["producer_restored"])
     journal = evidence_path(directory, item["observations"])
     require(digest(journal) == manifest.get("observations_sha256"), "observation journal checksum mismatch")
     previous, observations, first_rss, last_rss = None, 0, None, None
@@ -570,6 +678,8 @@ def validate_soak(directory, item, identity, policy, run_info):
         if fault is not None:
             require(fault in events and events[fault]["start_mono_ns"] <= mono <= events[fault]["end_mono_ns"],
                     "observation fault exemption outside controlled window")
+            if rc:
+                require(events[fault]["kind"] in {"backend-delay", "outage"}, "reload cannot excuse an unhealthy observation")
         state = sample["docker"]
         require(state.get("running") is True and state.get("oom_killed") is False and state.get("restart_count") == 0
                 and state.get("memory_limit_bytes") == 512 * 1024**2 and state.get("nano_cpus") == 10**9
@@ -577,6 +687,8 @@ def validate_soak(directory, item, identity, policy, run_info):
                 and state.get("cap_drop") == ["ALL"] and state.get("owner") == identity["scope"]
                 and state.get("image") == identity["image"] and re.fullmatch(r"sha256:[0-9a-f]{64}", state.get("image_id", "")),
                 "Docker observation violates private/runtime boundary")
+        if rc:
+            require(state["image_id"] == manifest["image_id"], "soak image ID changed")
         rss = integer(sample.get("rss_bytes"), "observed IOC RSS", 1, 512 * 1024**2)
         integer(sample.get("cpu_ticks"), "observed IOC CPU ticks", 0)
         producer = sample["producer"]
@@ -654,24 +766,41 @@ def validate_soak(directory, item, identity, policy, run_info):
     return seconds, events
 
 
-def validate_baseline_evidence(directory, item, api):
+def validate_baseline_evidence(directory, item, api, version):
     """Authenticate the published rollback identity before running workloads."""
     baseline = read(directory, item["candidate"])
     revision = baseline.get("revision", "")
     require(SHA.fullmatch(revision), "invalid rollback source revision")
     retained = read(directory, item["run"])
-    run_info = authenticated_run(retained, api, revision, "candidate-image.yml", dispatch_only=True,
-                                 published_baseline=True)
-    validate_candidate(baseline, directory, item["candidate"].removesuffix("candidate.json"), run_info, "0.8.2", revision)
+    if version == "0.9.0":
+        # The published qualification record authenticates this archived
+        # candidate run even after GitHub expires the Actions workflow.
+        run_info = validate_run(retained, revision, "candidate-image.yml", dispatch_only=True)
+    else:
+        run_info = authenticated_run(retained, api, revision, "candidate-image.yml", dispatch_only=True,
+                                     published_baseline=True)
+    validate_candidate(baseline, directory, item["candidate"].removesuffix("candidate.json"), run_info, version, revision)
     release = read(directory, item["release"])
-    live = api(f"repos/{REPOSITORY}/releases/tags/v0.8.2")
+    live = api(f"repos/{REPOSITORY}/releases/tags/v{version}")
     require(stable_release(release) == stable_release(live)
             and live.get("draft") is False and live.get("prerelease") is False
-            and live.get("tag_name") == "v0.8.2" and live.get("published_at"), "rollback image is not the published qualified 0.8.2")
+            and live.get("tag_name") == "v" + version and live.get("published_at"), "rollback image is not the published qualified " + version)
     assets = {a["name"]: a for a in live.get("assets", [])}
     require("candidate.json" in assets and "release-evidence.tar.gz" in assets, "rollback release lacks candidate qualification assets")
+    if version == "0.9.0":
+        require(baseline["image"] == IMAGE_REPOSITORY + "@" + BASELINE_DIGEST and revision == BASELINE_REVISION,
+                "rollback does not match the qualified 0.9.0 commit and image")
+        for name, path in (("candidate.json", item["candidate"]), ("qualification.json", "rollback/qualification.json")):
+            require(assets.get(name, {}).get("digest") == "sha256:" + digest(evidence_path(directory, path)),
+                    "rollback record differs from the published asset")
+        previous = read(directory, "rollback/qualification.json")
+        require(all(previous.get(k) == baseline[k] for k in ("version", "revision", "image", "platform"))
+                and previous.get("checks") == sorted(required_checks(version, revision))
+                and previous.get("candidate_run") == run_info["id"] and previous.get("candidate_attempt") == run_info["run_attempt"]
+                and previous.get("evidence", {}).get("ci/candidate-run.json") == digest(evidence_path(directory, item["run"])),
+                "published qualification does not match archived rollback run")
     tag = read(directory, item["tag"])
-    live_tag = api(f"repos/{REPOSITORY}/git/ref/tags/v0.8.2")["object"]
+    live_tag = api(f"repos/{REPOSITORY}/git/ref/tags/v{version}")["object"]
     if live_tag.get("type") == "tag":
         live_tag = api(f"repos/{REPOSITORY}/git/tags/{live_tag['sha']}")["object"]
     require(tag == live_tag and tag.get("type") == "commit" and tag.get("sha") == revision, "rollback release tag/source mismatch")
@@ -680,23 +809,30 @@ def validate_baseline_evidence(directory, item, api):
 
 def validate_rollback(directory, item, identity, api, qualification_run):
     report = read(directory, item["report"])
-    baseline = validate_baseline_evidence(directory, item, api)
+    version = rollback_version(identity["version"])
+    baseline = validate_baseline_evidence(directory, item, api, version)
     require(report.get("baseline_candidate_sha256") == digest(evidence_path(directory, item["candidate"]))
             and report.get("candidate_image") == identity["image"] and report.get("baseline_image") == baseline["image"]
-            and report.get("baseline_version") == "0.8.2", "rollback image identity mismatch")
+            and report.get("baseline_version") == version, "rollback image identity mismatch")
     for key in ("run_id", "run_attempt", "scope"):
         require(report.get(key) == identity[key], "rollback execution identity mismatch")
     for kind in ("config", "acf"):
         saved = digest(evidence_path(directory, item["saved_" + kind]))
         restored = digest(evidence_path(directory, item["restored_" + kind]))
         require(saved == restored == report.get(kind + "_sha256"), "rollback did not restore saved compatible " + kind + " bytes")
-    require(report.get("saved_before_candidate") is True and report.get("compatibility_checks") == ["0.8.2", identity["version"]],
+    require(report.get("saved_before_candidate") is True and report.get("compatibility_checks") == [version, identity["version"]],
             "saved configuration lacks both actual compatibility checks")
+    image_ids = {}
     for expected in (baseline, identity):
         check = read(directory, "rollback/check-" + expected["version"] + ".json")
         require(check.get("Config", {}).get("Image") == expected["image"]
                 and check.get("State", {}).get("ExitCode") == 0 and check.get("State", {}).get("Status") == "exited"
                 and check.get("Args") == ["--check-config", "/fixture/config.json"], "actual saved-config compatibility check missing or failed")
+        if identity["version"] == RC1:
+            identifier = check.get("Image", "")
+            require(re.fullmatch("sha256:[0-9a-f]{64}", identifier) and identifier not in image_ids.values(),
+                    "missing or duplicate rollback check image ID")
+            image_ids[expected["image"]] = identifier
     sequence = report.get("observations", [])
     require(len(sequence) == 3 and [s.get("phase") for s in sequence] == ["baseline-before", "candidate", "baseline-restored"],
             "rollback sequence incomplete")
@@ -724,9 +860,14 @@ def validate_rollback(directory, item, identity, api, qualification_run):
             authenticated_end = max(authenticated_end, dt.datetime.now(dt.timezone.utc).timestamp())
         require(timestamp(qualification_run["run_started_at"]) <= previous_time <= authenticated_end,
                 "rollback observation is outside authenticated qualification run")
-        validate_probe(observation["pva"], legacy=True)
+        validate_probe(observation["pva"], legacy=identity["version"] != RC1 or index != 1)
+        if identity["version"] == RC1:
+            require(inspected.get("Image") == image_ids[expected["image"]], "rollback local image ID changed")
+            require(observation["pva"].get("denied_put") == "SYS:qualification:config:reload",
+                    "rollback lacks an explicit administrative write denial")
     require(sequence[2]["pva"]["scalar"] > sequence[1]["pva"]["scalar"] and
             sequence[2]["pva"]["array"] > sequence[1]["pva"]["array"], "rollback lacks fresh restored PVA content")
+    return sequence
 
 
 def validate_external_evidence(directory, proof, identity, api):
@@ -741,6 +882,7 @@ def validate_external_evidence(directory, proof, identity, api):
             "candidate VERSION differs from merged source")
     policy = read(directory, proof["policy"])
     validate_policy(policy)
+    require(policy["version"] == version, "qualification policy version differs from candidate")
     policy_source = api(f"repos/{REPOSITORY}/contents/docs/qualification-policy.json?ref={revision}")
     require(policy_source.get("encoding") == "base64" and
             hashlib.sha256(base64.b64decode(policy_source["content"])).hexdigest() == digest(evidence_path(directory, proof["policy"])),
@@ -754,7 +896,9 @@ def validate_external_evidence(directory, proof, identity, api):
     candidate = read(directory, proof["candidate"]["record"])
     validate_candidate(candidate, directory, "candidate/", candidate_run, version, revision)
     require(candidate["image"] == identity["image"], "qualification tested a different candidate run/digest")
-    validate_ci(directory, proof["ci"], revision, api)
+    if version == RC1:
+        validate_source_inputs(read(directory, "candidate/source-inputs.json"), revision, api)
+    validate_ci(directory, proof["ci"], revision, api, version)
     return candidate_run, policy, instrumentation_hash
 
 
@@ -764,14 +908,19 @@ def snapshot_endpoints(directory, proof, tag_object):
     revision = identity["revision"]
     require(SHA.fullmatch(revision), "invalid snapshot source revision")
     prefix = f"repos/{REPOSITORY}/"
-    endpoints = {prefix + f"compare/{revision}...main", prefix + "releases/tags/v0.8.2",
-                 prefix + "git/ref/tags/v0.8.2",
+    baseline = rollback_version(identity["version"])
+    endpoints = {prefix + f"compare/{revision}...main", prefix + f"releases/tags/v{baseline}",
+                 prefix + f"git/ref/tags/v{baseline}",
                  prefix + f"actions/runs/{integer(identity['run_id'], 'run ID', 1)}"}
+    if identity["version"] == RC1:
+        endpoints.update(source_endpoints(revision))
     for path in ("VERSION", "docs/qualification-policy.json", "scripts/qualification-timings.patch",
                  "CMakeLists.txt", ".github/workflows/native.yml"):
         endpoints.add(prefix + f"contents/{path}?ref={revision}")
-    for path in (proof["candidate"]["run"], proof["rollback"]["run"],
-                 proof["ci"]["native"]["run"], proof["ci"]["image"]["run"]):
+    runs = [proof["candidate"]["run"], proof["ci"]["native"]["run"], proof["ci"]["image"]["run"]]
+    if baseline == "0.8.2":
+        runs.append(proof["rollback"]["run"])
+    for path in runs:
         retained = read(directory, path)
         run_id = integer(retained.get("id"), "run ID", 1)
         endpoints.add(prefix + f"actions/runs/{run_id}")
@@ -798,7 +947,8 @@ def sealed_snapshot_api(directory, proof):
             and snapshot.get("identity") == proof["identity"], "GitHub snapshot attempt/source identity mismatch")
     responses = snapshot.get("responses")
     require(isinstance(responses, dict), "missing GitHub snapshot responses")
-    tag_endpoint = f"repos/{REPOSITORY}/git/ref/tags/v0.8.2"
+    baseline = rollback_version(proof["identity"]["version"])
+    tag_endpoint = f"repos/{REPOSITORY}/git/ref/tags/v{baseline}"
     require(isinstance(responses.get(tag_endpoint), dict), "missing GitHub snapshot rollback tag")
     expected = snapshot_endpoints(directory, proof, responses[tag_endpoint].get("object"))
     require(set(responses) == expected and all(isinstance(value, dict) for value in responses.values()),
@@ -831,8 +981,8 @@ def verify_collected_bundle(directory, record):
 def verify_bundle(directory, record, run_info, api, active=False):
     require(type(record.get("schema")) is int and record.get("schema") == 1, "missing qualification proof schema")
     version, revision = record.get("version", ""), record.get("revision", "")
-    require(version == "0.9.0" and SHA.fullmatch(revision),
-            "qualification policy supports only exact final merged VERSION 0.9.0")
+    baseline = rollback_version(version)
+    require(SHA.fullmatch(revision), "invalid qualification revision")
     validate_run(run_info, revision, "qualify-image.yml", dispatch_only=True, active=active)
     require(record.get("run_id") == run_info["id"] and record.get("run_attempt") == run_info["run_attempt"]
             and record.get("platform") == "linux/amd64", "qualification run/platform mismatch")
@@ -855,6 +1005,9 @@ def verify_bundle(directory, record, run_info, api, active=False):
     candidate_run, policy, instrumentation_hash = validate_external_evidence(directory, proof, identity, api)
     require(record.get("candidate_run") == candidate_run["id"]
             and record.get("candidate_attempt") == candidate_run["run_attempt"], "qualification tested a different candidate run/digest")
+    if version == RC1:
+        require(record.get("scope") == identity["scope"] and proof["soak"].get("manifest") == "soak/collector.json"
+                and proof["soak"].get("config") == "soak/config.json", "unexpected RC scope or soak evidence")
     seconds, events = validate_soak(directory, proof["soak"], identity, policy, run_info)
     frame_report, frame_run = execution(directory, proof["frames"], identity)
     validate_frames(frame_report, frame_run, policy)
@@ -864,7 +1017,23 @@ def verify_bundle(directory, record, run_info, api, active=False):
             require(read(directory, entry["execution"])["instrumentation_sha256"] == instrumentation_hash,
                     "periodic imaging uses different timing instrumentation")
     validate_capacity(directory, proof["capacity"], identity, policy, events)
-    validate_rollback(directory, proof["rollback"], identity, api, run_info)
-    require(record.get("checks") == sorted(CHECKS) and record.get("soak_seconds") == seconds
-            and record.get("rollback_version") == "0.8.2", "qualification summary differs from derived proof")
+    sequence = validate_rollback(directory, proof["rollback"], identity, api, run_info)
+    if version == RC1:
+        import rc_gateway_rollback
+        import rc_timing
+        manifest = read(directory, proof["soak"]["manifest"])
+        require(sequence[1]["container"] == manifest["ioc_container"]
+                and sequence[1]["inspect"].get("Image") == manifest["image_id"]
+                and timestamp(sequence[1]["utc"]) <= timestamp(manifest["started_at"])
+                and timestamp(sequence[2]["utc"]) >= timestamp(manifest["ended_at"]),
+                "rollback does not enclose the same candidate soak")
+        for entry in [proof["frames"], *proof["capacity"], *manifest["workloads"]]:
+            executed = read(directory, entry["execution"])
+            require(executed["ioc_container"] == manifest["ioc_container"]
+                    and manifest["start_mono_ns"] <= executed["start_mono_ns"] < executed["end_mono_ns"] <= manifest["end_mono_ns"],
+                    "workload execution outside candidate runtime")
+        rc_timing.validate_run(directory, proof.get("timing", {}), identity, policy, manifest, run_info)
+        rc_gateway_rollback.verify(directory, identity)
+    require(record.get("checks") == sorted(required_checks(version, revision)) and record.get("soak_seconds") == seconds
+            and record.get("rollback_version") == baseline, "qualification summary differs from derived proof")
     return record

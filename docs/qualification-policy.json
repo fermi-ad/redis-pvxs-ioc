@@ -1,7 +1,18 @@
 {
   "schema": 1,
-  "version": "0.9.0",
-  "profile": "scalar-array-imaging-fanout-v1",
+  "version": "1.0.0-rc.1",
+  "profile": "scalar-array-imaging-fanout-xrm-v1",
+  "rollback_version": "0.9.0",
+  "rollback_revision": "869c076f9851a2eb58e63a9d16c8db3cec4e0524",
+  "rollback_digest": "sha256:79ecf695a4096523d6396988c669dbef0c35eed8c178b348c4ce518da1209a43",
+  "timing": {
+    "startup_clients": [16, 32, 64],
+    "trials_per_count": 20,
+    "startup_seconds": 5,
+    "redis_seconds": 20,
+    "xrm_seconds": 20,
+    "xrm_repeated_seconds": 45
+  },
   "soak_seconds": 86400,
   "scalar_rate_hz": 100,
   "array_elements": 4096,
@@ -12,8 +23,8 @@
   "frame_max_produced_hz": 10.01,
   "fanout_min_produced_hz": 999,
   "fanout_max_produced_hz": 1002,
-  "pacing_rationale": "0.9.0 release choice: measure all 599 producer steady-clock send intervals at nominal 10 Hz, accepting 0.1 percent average scheduling variation. Keep every send time, maximum scheduling lateness and the existing 90-second whole-run bound. Require the hourly representative fan-out's actual produced_hz within 999..1002 Hz; the existing client counts all 10000 samples over a 9999-interval span, so nominal 1000 Hz reports about 1000.1 Hz. Target labels alone are insufficient.",
+  "pacing_rationale": "Measure 599 steady-clock send intervals at 10 Hz. Permit 0.1 percent average scheduling variation. Keep every send time and the maximum lateness. Limit the run to 90 seconds. The fan-out client counts 10000 samples over 9999 intervals, so a nominal rate of 1000 Hz gives about 1000.1 Hz. Require a measured rate between 999 and 1002 Hz.",
   "soak_max_rss_growth_bytes": 67108864,
-  "resource_rationale": "0.9.0 release choice: limit the IOC to one CPU and 512 MiB; reject final RSS growth above 64 MiB over the measured day. Retain every CPU/RSS observation and all peaks for review rather than treating the limit as proof of a plateau.",
-  "representativeness": "0.9.0 release profile: continuous 100 Hz UInt32 scalar and 4096-element UInt32 array; each hourly interval also carries 600 full HD Mono8 frames at 10 fps and 10000 updates to 16 independent PVA clients at 1000 Hz. Exercise actual reload, backend delay and outage/recovery in the same owned runtime. Independent Instrumentation approval of the containing release PR accepts this fixture; it does not establish limits for every production portfolio."
+  "resource_rationale": "Limit the IOC to one CPU and 512 MiB. Retain all CPU and RSS measurements. Reject final RSS growth above 64 MiB and observation gaps longer than 45 seconds.",
+  "representativeness": "Run the 100 Hz UInt32 scalar and array workload continuously. Each hour transfer 600 full HD Mono8 frames at 10 Hz and 10000 updates to 16 independent PVA clients at 1000 Hz. Run the startup trials before the soak. Test Redis and XRM recovery in the first and last hours."
 }

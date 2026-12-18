@@ -1,7 +1,7 @@
 diff --git a/src/Makefile b/src/Makefile
 --- a/src/Makefile
 +++ b/src/Makefile
-@@ -59,6 +59,7 @@
+@@ -60,6 +60,7 @@
  INC += pvxs/sharedpv.h
  INC += pvxs/source.h
  INC += pvxs/client.h
@@ -9,7 +9,7 @@ diff --git a/src/Makefile b/src/Makefile
  
  LIBRARY = pvxs
  
-@@ -89,6 +90,7 @@
+@@ -93,6 +94,7 @@
  LIB_SRCS += serverintrospect.cpp
  LIB_SRCS += serverget.cpp
  LIB_SRCS += servermon.cpp
@@ -17,7 +17,7 @@ diff --git a/src/Makefile b/src/Makefile
  LIB_SRCS += serversource.cpp
  LIB_SRCS += sharedpv.cpp
  
-@@ -99,6 +101,7 @@
+@@ -103,6 +105,7 @@
  LIB_SRCS += clientget.cpp
  LIB_SRCS += clientmon.cpp
  LIB_SRCS += clientdiscover.cpp
@@ -57,7 +57,7 @@ diff --git a/src/clientget.cpp b/src/clientget.cpp
      Value pvRequest;
      // For RPC, the user provided argument Value
      // For GET, PUT a duplicate of RequestInfo::prototype
-@@ -212,11 +214,14 @@
+@@ -222,11 +224,14 @@
          loop.dispatch([self, a, cb, put]() mutable {
              if(self->autoExec) {
                  client::Result ret(std::make_exception_ptr(std::invalid_argument("reExec() requires Operation creation with .autoExec(false)")));
@@ -72,9 +72,9 @@ diff --git a/src/clientget.cpp b/src/clientget.cpp
                  return;
 +            }
  
-             if(self->op==RPC) {
-                 self->arg = std::move(a);
-@@ -252,8 +257,16 @@
+             if(self->done_busy)
+                 throw std::logic_error("done callback in progress");
+@@ -268,8 +273,16 @@
          _reExecImpl(true, arg, std::move(resultcb));
      }
  
@@ -91,26 +91,28 @@ diff --git a/src/clientget.cpp b/src/clientget.cpp
          if(op==Put && !put) {
              state = GPROp::GetOPut;
  
-@@ -280,6 +293,18 @@
-                 state = GPROp::Exec;
+@@ -305,6 +318,20 @@
+             builder_busy = false;
+         }
  
-             } catch(std::exception& e) {
-+                result = Result(std::current_exception());
-+                state = GPROp::Done;
-+            }
-+        }
-+
 +        // The guard runs after a successful builder and before any execution
 +        // bytes are serialized.  The automatic PUT prefetch is not the mutation.
 +        if(state!=GPROp::Done && !(state==GPROp::GetOPut && autoExec)) {
 +            try {
 +                if(beforeSend) beforeSend();
++                if(state==GPROp::Done)
++                    return; // cancel() already sent the destroy request
 +                attempted = true;
 +            } catch(...) {
-                 result = Result(std::current_exception());
-                 state = GPROp::Done;
-             }
-@@ -364,8 +389,8 @@
++                result = Result(std::current_exception());
++                state = GPROp::Done;
++            }
++        }
++
+         // act on new operation state
+ 
+         {
+@@ -384,8 +411,8 @@
          if(state==Connecting || state==Done) {
              // noop
  
@@ -121,7 +123,7 @@ diff --git a/src/clientget.cpp b/src/clientget.cpp
              state = Done;
              result = Result(std::make_exception_ptr(Disconnect()));
  
-@@ -500,7 +525,7 @@
+@@ -520,7 +547,7 @@
      decltype (gpr->state) prev = gpr->state;
  
      if(!sts.isSuccess()) {
@@ -130,16 +132,16 @@ diff --git a/src/clientget.cpp b/src/clientget.cpp
  
          if(gpr->state==GPROp::Exec && !gpr->autoExec) {
              gpr->state = GPROp::Idle; // repeated exec may yield a different result
-@@ -519,7 +544,7 @@
- 
+@@ -540,7 +567,7 @@
+         gpr->onInit_busy = true;
          try {
              if(gpr->onInit)
 -                gpr->onInit(data);
 +                gpr->onInit(data, remoteStatus(sts));
+             gpr->onInit_busy = false;
          } catch(std::exception& e) {
-             log_err_printf(setup, "Server %s op%02x \"%s\" onInit() error: %s\n",
-                            peerName.c_str(), cmd, gpr->chan->name.c_str(), e.what());
-@@ -544,14 +569,14 @@
+             gpr->onInit_busy = false;
+@@ -567,14 +594,14 @@
          } else {
              // deliver get result
              gpr->state = GPROp::Idle;
@@ -156,7 +158,7 @@ diff --git a/src/clientget.cpp b/src/clientget.cpp
  
          if(!gpr->autoExec) {
              gpr->state = GPROp::Idle;
-@@ -633,6 +658,7 @@
+@@ -662,6 +689,7 @@
      op->setDone(std::move(_result), std::move(_onInit));
      op->autoExec = _autoexec;
      op->pvRequest = _buildReq();
@@ -164,7 +166,7 @@ diff --git a/src/clientget.cpp b/src/clientget.cpp
  
      return gpr_setup(context, _name, _server, std::move(op), _syncCancel);
  }
-@@ -663,6 +689,7 @@
+@@ -692,6 +720,7 @@
      op->getOput = _doGet;
      op->autoExec = _autoexec;
      op->pvRequest = _buildReq();
@@ -172,7 +174,7 @@ diff --git a/src/clientget.cpp b/src/clientget.cpp
  
      return gpr_setup(context, _name, _server, std::move(op), _syncCancel);
  }
-@@ -671,13 +698,11 @@
+@@ -700,13 +729,11 @@
  {
      if(!ctx)
          throw std::logic_error("NULL Builder");
@@ -187,7 +189,7 @@ diff --git a/src/clientget.cpp b/src/clientget.cpp
      if(_argument) {
          if(!_autoexec)
              throw std::invalid_argument("Pass RPC argument during reExec()");
-@@ -688,6 +713,7 @@
+@@ -717,6 +744,7 @@
      }
      op->autoExec = _autoexec;
      op->pvRequest = _buildReq();
@@ -214,7 +216,7 @@ diff --git a/src/clientimpl.h b/src/clientimpl.h
  
  struct Channel;
  struct ContextImpl;
-@@ -142,7 +151,9 @@
+@@ -143,7 +152,9 @@
  
      CASE(GET);
      CASE(PUT);
@@ -225,7 +227,7 @@ diff --git a/src/clientimpl.h b/src/clientimpl.h
      CASE(MONITOR);
      CASE(RPC);
      CASE(GET_FIELD);
-@@ -151,6 +162,7 @@
+@@ -152,6 +163,7 @@
  #undef CASE
  
      void handle_GPR(pva_app_msg_t cmd);
@@ -236,15 +238,15 @@ diff --git a/src/clientimpl.h b/src/clientimpl.h
 diff --git a/src/clientintrospect.cpp b/src/clientintrospect.cpp
 --- a/src/clientintrospect.cpp
 +++ b/src/clientintrospect.cpp
-@@ -21,6 +21,7 @@
- {
+@@ -22,6 +22,7 @@
      std::function<void(Result&&)> done;
      Value result;
+     bool done_busy = false;
 +    std::string subField;
  
      enum state_t {
          Connecting, // waiting for an active Channel
-@@ -87,8 +88,7 @@
+@@ -89,8 +90,7 @@
  
              to_wire(R, chan->sid);
              to_wire(R, ioid);
@@ -254,8 +256,8 @@ diff --git a/src/clientintrospect.cpp b/src/clientintrospect.cpp
          }
          chan->statTx += conn->enqueueTxBody(CMD_GET_FIELD);
  
-@@ -163,9 +163,9 @@
-         auto done = std::move(info->done);
+@@ -164,9 +164,9 @@
+     if(info->done) {
          Result res;
          if(sts.isSuccess()) {
 -            res = Result(std::move(prototype), peerName);
@@ -264,9 +266,9 @@ diff --git a/src/clientintrospect.cpp b/src/clientintrospect.cpp
 -            res = Result(std::make_exception_ptr(RemoteError(sts.msg)));
 +            res = Result(std::make_exception_ptr(RemoteError(remoteStatus(sts))), remoteStatus(sts));
          }
+         info->done_busy = true;
          try {
-             done(std::move(res));
-@@ -190,6 +190,7 @@
+@@ -193,6 +193,7 @@
      auto context(ctx->impl->shared_from_this());
  
      auto op(std::make_shared<InfoOp>(context->tcp_loop, _name));
@@ -294,8 +296,8 @@ diff --git a/src/clientmon.cpp b/src/clientmon.cpp
 +    std::function<void (Subscription&, const Value&, const RemoteStatus&)> onInit;
      std::function<void(Subscription&)> event;
      Value pvRequest;
-     bool pipeline = false;
-@@ -118,33 +120,42 @@
+     bool event_busy = false;
+@@ -122,33 +124,42 @@
          }
      }
  
@@ -363,7 +365,7 @@ diff --git a/src/clientmon.cpp b/src/clientmon.cpp
      }
  
      virtual void stats(SubscriptionStat& ret, bool reset) override final {
-@@ -159,7 +170,7 @@
+@@ -163,7 +174,7 @@
          }
      }
  
@@ -372,7 +374,7 @@ diff --git a/src/clientmon.cpp b/src/clientmon.cpp
      {
          {
              if(!queue.empty()) {
-@@ -193,8 +204,11 @@
+@@ -197,8 +208,11 @@
  
                  if(ent.exc)
                      std::rethrow_exception(ent.exc);
@@ -385,7 +387,7 @@ diff --git a/src/clientmon.cpp b/src/clientmon.cpp
  
              } else {
                  needNotify = true;
-@@ -212,6 +226,14 @@
+@@ -216,6 +230,14 @@
              Guard G(lock);
              _pop(ret, true);
          }
@@ -400,7 +402,7 @@ diff --git a/src/clientmon.cpp b/src/clientmon.cpp
          return ret;
      }
  
-@@ -486,6 +508,7 @@
+@@ -499,6 +521,7 @@
  
      RequestInfo* info=nullptr;
      bool servSquash = false;
@@ -408,7 +410,7 @@ diff --git a/src/clientmon.cpp b/src/clientmon.cpp
      if(M.good()) {
          auto it = opByIOID.find(ioid);
          if(it!=opByIOID.end()) {
-@@ -590,15 +613,9 @@
+@@ -603,15 +626,9 @@
  
              BitMask overrun;
              from_wire(M, overrun);
@@ -427,7 +429,7 @@ diff --git a/src/clientmon.cpp b/src/clientmon.cpp
          }
      }
  
-@@ -614,7 +631,7 @@
+@@ -627,7 +644,7 @@
      Entry update;
  
      if(!sts.isSuccess()) {
@@ -436,8 +438,8 @@ diff --git a/src/clientmon.cpp b/src/clientmon.cpp
          mon->state = SubscriptionImpl::Done;
  
      } else if(mon->state==SubscriptionImpl::Creating) {
-@@ -626,7 +643,7 @@
- 
+@@ -640,7 +657,7 @@
+         mon->onInit_busy = true;
          try {
              if(mon->onInit)
 -                mon->onInit(*mon, info->prototype);
@@ -445,7 +447,7 @@ diff --git a/src/clientmon.cpp b/src/clientmon.cpp
          }catch(std::exception& e){
              mon->state = SubscriptionImpl::Done;
              update.exc = std::current_exception();
-@@ -640,6 +657,8 @@
+@@ -655,6 +672,8 @@
  
      } else if(data) { // Idle or Running
          update.val = std::move(data);
@@ -454,7 +456,7 @@ diff --git a/src/clientmon.cpp b/src/clientmon.cpp
  
      } else {
          // NULL update.  can this happen?
-@@ -690,7 +709,24 @@
+@@ -705,7 +724,24 @@
                                   peerName.c_str(),
                                   mon->chan->name.c_str());
  
@@ -480,7 +482,7 @@ diff --git a/src/clientmon.cpp b/src/clientmon.cpp
                  mon->nCliSquash++;
  
              } else if(update.exc || update.val) {
-@@ -707,7 +743,7 @@
+@@ -722,7 +758,7 @@
                                  peerName.c_str(),
                                  mon->chan->name.c_str());
  
@@ -493,7 +495,7 @@ diff --git a/src/clientproxy.cpp b/src/clientproxy.cpp
 new file mode 100644
 --- /dev/null
 +++ b/src/clientproxy.cpp
-@@ -0,0 +1,311 @@
+@@ -0,0 +1,322 @@
 +/** Project-owned PVA PROCESS, PUT_GET, and ARRAY client support. */
 +#include <limits>
 +#include <pvxs/log.h>
@@ -514,6 +516,8 @@ new file mode 100644
 +    std::function<void(Result&&)> setupResult, completion;
 +    std::function<void()> beforeSend;
 +    ProxyRequest request;
++    // cancel() can run synchronously inside either callback.
++    bool onInitBusy = false, beforeSendBusy = false;
 +    bool pending = false;
 +    bool setupSucceeded = false;
 +    enum { Connecting, Creating, Idle, Executing, Done } state = Connecting;
@@ -562,7 +566,9 @@ new file mode 100644
 +        bool ret=false;
 +        loop.tryCall([this, &ret]() {
 +            ret=cancelImpl(false);
-+            setupResult={}; onInit={}; beforeSend={};
++            setupResult={};
++            if(!onInitBusy) onInit={};
++            if(!beforeSendBusy) beforeSend={};
 +        });
 +        return ret;
 +    }
@@ -632,8 +638,11 @@ new file mode 100644
 +                payload=shared_array<const void>(array.dataPtr(), size_t(request.count), array.original_type());
 +            }
 +            // Admission hook is the last user callback before serialization.
++            beforeSendBusy=true;
 +            if(beforeSend) beforeSend();
++            beforeSendBusy=false;
 +        } catch(...) {
++            beforeSendBusy=false;
 +            pending=false;
 +            deliver(take(completion), Result(std::current_exception()));
 +            return;
@@ -765,8 +774,12 @@ new file mode 100644
 +            return;
 +        }
 +        op->state=ProxyOp::Idle;
-+        try { if(op->onInit) op->onInit(op->prototype, remoteStatus(status)); }
-+        catch(...) {
++        op->onInitBusy=true;
++        try {
++            if(op->onInit) op->onInit(op->prototype, remoteStatus(status));
++            op->onInitBusy=false;
++        } catch(...) {
++            op->onInitBusy=false;
 +            auto error=std::current_exception(); op->failSetup(error); return;
 +        }
 +        op->setupSucceeded=true;
@@ -1179,7 +1192,7 @@ diff --git a/src/pvxs/source.h b/src/pvxs/source.h
  #include "srvcommon.h"
  
  namespace pvxs {
-@@ -23,21 +24,29 @@
+@@ -23,22 +24,30 @@
  struct PVXS_API ConnectOp : public OpBase, public RemoteLogger {
  protected:
      Value _pvRequest;
@@ -1191,12 +1204,13 @@ diff --git a/src/pvxs/source.h b/src/pvxs/source.h
  
      //! For GET_FIELD, GET, or PUT.  Inform peer of our data-type.
      //! @throws std::runtime_error if the client pvRequest() field mask does not select any fields of prototype.
+     //! @since 1.5.3 Does not synchronize with server worker thread
      virtual void connect(const Value& prototype) =0;
 +    virtual void connect(const Value& prototype, const RemoteStatus& status) {
 +        if(status.isSuccess()) connect(prototype); else error(status);
 +    }
      //! Indicate that this operation can not be setup
-     //! @since 1.2.3 Does not block
+     //! @since 1.2.3 Does not synchronize with server worker thread
      virtual void error(const std::string& msg) =0;
 +    virtual void error(const RemoteStatus& status) { error(status.message); }
  
@@ -1210,7 +1224,7 @@ diff --git a/src/pvxs/source.h b/src/pvxs/source.h
      {}
      virtual ~ConnectOp();
  
-@@ -82,6 +91,13 @@
+@@ -90,6 +99,13 @@
  protected:
      virtual bool doPost(const Value& val, bool maybe, bool force) =0;
  public:
@@ -1224,7 +1238,7 @@ diff --git a/src/pvxs/source.h b/src/pvxs/source.h
  
      //! Add a new entry to the monitor queue.
      //! If nFree()<=0 the output queue will be over-filled with this element.
-@@ -112,6 +128,8 @@
+@@ -124,6 +140,8 @@
      void finish() {
          doPost(Value(), false, true);
      }
@@ -1233,7 +1247,7 @@ diff --git a/src/pvxs/source.h b/src/pvxs/source.h
  
      //! Poll information and statistics for this subscription.
      //! @since 1.1.0 Added 'reset' argument.
-@@ -133,6 +151,52 @@
+@@ -148,6 +166,52 @@
      virtual void onLowMark(std::function<void()>&&) =0;
  };
  
@@ -1286,7 +1300,7 @@ diff --git a/src/pvxs/source.h b/src/pvxs/source.h
  //! Handle for subscription which is being setup
  struct PVXS_API MonitorSetupOp : public OpBase, public RemoteLogger {
  protected:
-@@ -144,10 +208,16 @@
+@@ -159,10 +223,16 @@
      //! The queue is initially stopped.
      //! @throws std::runtime_error if the client pvRequest() field mask does not select any fields of prototype.
      virtual std::unique_ptr<MonitorControlOp> connect(const Value& prototype) =0;
@@ -1303,16 +1317,16 @@ diff --git a/src/pvxs/source.h b/src/pvxs/source.h
  
      MonitorSetupOp(const std::string& name,
             const std::shared_ptr<const ClientCredentials>& cred, op_t op,
-@@ -176,6 +246,8 @@
-     virtual void onRPC(std::function<void(std::unique_ptr<ExecOp>&&, Value&&)>&& fn)=0;
-     //! Invoked when the peer create a new subscription
+@@ -198,6 +268,8 @@
+     //! @note Synchronizes with server worker thread
+     //!       Functor executes on server worker
      virtual void onSubscribe(std::function<void(std::unique_ptr<MonitorSetupOp>&&)>&&)=0;
 +    //! Invoked when a native PROCESS, PUT_GET, or ARRAY operation is requested.
 +    virtual void onProxy(std::function<void(std::unique_ptr<ProxySetupOp>&&)>&&) {}
  
      //! Callback when the channel closes (eg. peer disconnect)
-     virtual void onClose(std::function<void(const std::string&)>&&) =0;
-@@ -194,6 +266,10 @@
+     //! @note Synchronizes with server worker thread
+@@ -220,6 +292,10 @@
  #endif
  private:
      virtual void _updateInfo(const std::shared_ptr<const ReportInfo>& info) =0;
@@ -1391,17 +1405,7 @@ diff --git a/src/server.cpp b/src/server.cpp
 diff --git a/src/serverchan.cpp b/src/serverchan.cpp
 --- a/src/serverchan.cpp
 +++ b/src/serverchan.cpp
-@@ -55,6 +55,9 @@
-     }
- 
-     auto fn(std::move(onClose));
-+    // A moved-from std::function is not guaranteed to be empty (in
-+    // particular libc++ can retain a small trivially copyable target).
-+    onClose = nullptr;
-     if(fn)
-         fn("");
- }
-@@ -112,6 +115,17 @@
+@@ -119,6 +119,17 @@
      });
  }
  
@@ -1419,7 +1423,7 @@ diff --git a/src/serverchan.cpp b/src/serverchan.cpp
  void ServerChannelControl::onClose(std::function<void(const std::string&)>&& fn)
  {
      auto serv = server.lock();
-@@ -127,32 +141,50 @@
+@@ -134,32 +145,50 @@
      });
  }
  
@@ -1494,12 +1498,12 @@ diff --git a/src/serverchan.cpp b/src/serverchan.cpp
      });
  }
  
-@@ -303,7 +335,7 @@
+@@ -310,7 +339,7 @@
                      if(chan->state!=ServerChan::Creating) {
                          msg = "rejected";
  
--                    } else if(chan->onOp || chan->onRPC || chan->onSubscribe || chan->onClose) {
-+                    } else if(chan->onOp || chan->onRPC || chan->onSubscribe || chan->onProxy || chan->onClose) {
+-                    } else if(chan->onOp || chan->onRPC || chan->onSubscribe) {
++                    } else if(chan->onOp || chan->onRPC || chan->onSubscribe || chan->onProxy) {
                          msg = "accepted";
                          claimed = true;
  
@@ -1516,35 +1520,18 @@ diff --git a/src/serverconn.cpp b/src/serverconn.cpp
  void ServerConn::handle_CANCEL_REQUEST()
  {
      EvInBuf M(peerBE, segBuf.get(), 16);
-@@ -285,8 +282,10 @@
-     if(op->state==ServerOp::Executing) {
+@@ -286,8 +283,10 @@
          op->state = ServerOp::Idle;
  
--        if(op->onCancel)
--            op->onCancel();
-+        auto fn(std::move(op->onCancel));
-+        op->onCancel = nullptr;
-+        if(fn)
-+            fn();
- 
-     } else {
-         // an allowed race
-@@ -491,6 +490,7 @@
- 
-     if(state==ServerOp::Executing && onCancel) {
-         auto fn(std::move(onCancel));
-+        onCancel = nullptr;
-         fn();
-     }
- 
-@@ -498,6 +498,7 @@
- 
-     onCancel = nullptr;
-     auto closer(std::move(onClose));
-+    onClose = nullptr;
-     bool notify = closer.operator bool();
- 
-     if(auto ch = chan.lock()) {
+         if(op->onCancel) {
++            decltype(op->onCancel) fn;
++            fn.swap(op->onCancel);
+             try {
+-                op->onCancel();
++                fn();
+             }catch(std::exception& e){
+                 log_err_printf(connsetup, "IOID %u to \"%s\" remote onCancel() error: %s\n",
+                                unsigned(ioid), chan->name.c_str(), e.what());
 diff --git a/src/serverconn.h b/src/serverconn.h
 --- a/src/serverconn.h
 +++ b/src/serverconn.h
@@ -1626,18 +1613,22 @@ diff --git a/src/serverget.cpp b/src/serverget.cpp
                  // noop
  
              } else if(cmd==CMD_GET || (cmd==CMD_PUT && (subcmd&0x40))) {
-@@ -70,10 +74,6 @@
+@@ -69,11 +73,9 @@
+                 if(value)
                      throw std::logic_error("PUT reply can't include Value");
              }
-         }
+-        }
 -
 -        Status sts{};
 -        if(!msg.empty())
 -            sts = Status::error(msg);
++            // This cancellation handler belongs only to the completed generation.
++            onCancel = nullptr;
++        }
  
          {
              (void)evbuffer_drain(conn->txBody.get(), evbuffer_get_length(conn->txBody.get()));
-@@ -149,6 +149,7 @@
+@@ -149,6 +151,7 @@
      pva_app_msg_t cmd = pva_app_msg_t(-1); //spoil
      uint8_t subcmd = 0u; // valid when state==Executing or Creating
      bool lastRequest=false;
@@ -1645,14 +1636,10 @@ diff --git a/src/serverget.cpp b/src/serverget.cpp
  
      std::shared_ptr<const FieldDesc> type;
      Value pvRequest;
-@@ -181,10 +182,18 @@
+@@ -181,6 +184,14 @@
  
      virtual void connect(const Value& prototype) override final
      {
--        auto serv = server.lock();
--        if(!serv)
--            return;
--        serv->acceptor_loop.call([this, &prototype](){
 +        connect(prototype, RemoteStatus());
 +    }
 +    virtual void connect(const Value& prototype, const RemoteStatus& status) override final
@@ -1661,23 +1648,28 @@ diff --git a/src/serverget.cpp b/src/serverget.cpp
 +            error(status);
 +            return;
 +        }
-+        auto serv = server.lock();
-+        if(!serv)
-+            return;
-+        serv->acceptor_loop.call([this, &prototype, &status](){
+         if(!prototype && _op!=RPC)
+             throw std::invalid_argument("Must provide prototype");
+ 
+@@ -193,7 +204,7 @@
+ 
+         auto op(this->op);
+         auto pvR(_pvRequest);
+-        serv->acceptor_loop.dispatch([prototype, op, pvR](){
++        serv->acceptor_loop.dispatch([prototype, op, pvR, status](){
              if(auto oper = op.lock()) {
-                 if(oper->state!=ServerOp::Creating)
-                     return;
-@@ -200,7 +209,7 @@
-                     oper->pvMask = request2mask(oper->type.get(), _pvRequest);
+                 auto chan(oper->chan.lock());
+                 if(!chan)
+@@ -219,7 +230,7 @@
+                     }
                  }
  
 -                oper->doReply(Value(), std::string());
 +                oper->doReply(Value(), serverStatus(status));
              }
          });
-     }
-@@ -217,6 +226,18 @@
+         didConnect = true;
+@@ -237,6 +248,18 @@
                  if(oper->state==ServerOp::Creating)
                      oper->doReply(Value(), msg);
              }
@@ -1696,7 +1688,7 @@ diff --git a/src/serverget.cpp b/src/serverget.cpp
          });
      }
  
-@@ -274,6 +295,7 @@
+@@ -297,6 +320,7 @@
          :server::ExecOp(name, conn->cred, cmd2op(cmd), op->pvRequest)
          ,server(server)
          ,op(op)
@@ -1704,7 +1696,7 @@ diff --git a/src/serverget.cpp b/src/serverget.cpp
      {}
      virtual ~ServerGPRExec() {}
  
-@@ -284,13 +306,23 @@
+@@ -307,13 +331,23 @@
  
      virtual void reply(const Value& val) override final
      {
@@ -1730,7 +1722,7 @@ diff --git a/src/serverget.cpp b/src/serverget.cpp
              }
          });
      }
-@@ -299,14 +331,19 @@
+@@ -322,14 +356,19 @@
      {
          if(msg.empty())
              throw std::invalid_argument("Must provide error message");
@@ -1758,7 +1750,7 @@ diff --git a/src/serverget.cpp b/src/serverget.cpp
          });
      }
  
-@@ -317,7 +354,8 @@
+@@ -340,7 +379,8 @@
              return;
          serv->acceptor_loop.call([this, &fn](){
              if(auto oper = op.lock())
@@ -1768,7 +1760,7 @@ diff --git a/src/serverget.cpp b/src/serverget.cpp
          });
      }
  
-@@ -332,11 +370,24 @@
+@@ -355,11 +395,24 @@
  
      virtual void logRemote(Level lvl, const std::string& msg) override final
      {
@@ -1794,7 +1786,7 @@ diff --git a/src/serverget.cpp b/src/serverget.cpp
  
      INST_COUNTER(ServerGPRExec);
  };
-@@ -470,6 +521,7 @@
+@@ -493,6 +546,7 @@
              if(!op->lastRequest)
                  op->lastRequest = subcmd&0x10;
  
@@ -1817,7 +1809,7 @@ diff --git a/src/serverintrospect.cpp b/src/serverintrospect.cpp
          ,server(server)
          ,op(op)
      {}
-@@ -73,17 +74,29 @@
+@@ -73,16 +74,28 @@
  
      virtual void connect(const Value& prototype) override final
      {
@@ -1829,27 +1821,47 @@ diff --git a/src/serverintrospect.cpp b/src/serverintrospect.cpp
 +            error(status);
 +            return;
 +        }
-         auto desc = Value::Helper::desc(prototype);
-         if(!desc)
+         if(!prototype)
              throw std::logic_error("Can't reply to GET_FIELD with Null prototype");
 -        Status sts{Status::Ok};
--        doReply(desc, sts);
-+        doReply(desc, serverStatus(status));
+-        doReply(prototype, sts);
++        doReply(prototype, serverStatus(status));
      }
  
      virtual void error(const std::string &msg) override final
      {
          Status sts{Status::Error, msg};
-         doReply(nullptr, sts);
+         doReply(Value(), sts);
 +    }
 +
 +    virtual void error(const RemoteStatus& status) override final
 +    {
-+        doReply(nullptr, serverStatus(status));
++        doReply(Value(), serverStatus(status));
      }
  
-     void doReply(const FieldDesc* type, const Status& sts)
-@@ -164,7 +177,7 @@
+     void doReply(const Value& prototype, const Status& sts)
+@@ -118,19 +131,7 @@
+ 
+     virtual void logRemote(Level lvl, const std::string& msg) override final
+     {
+-        auto serv = server.lock();
+-        if(!serv)
+-            return;
+-        std::string m(msg); // copy for bind
+-        serv->acceptor_loop.dispatch([this, lvl, m](){
+-            if(auto oper = op.lock()) {
+-                if(auto chan = oper->chan.lock()) {
+-                    if(auto conn = chan->conn.lock()) {
+-                        conn->logRemote(oper->ioid, lvl, m);
+-                    }
+-                }
+-            }
+-        });
++        doLogRemote(this, lvl, msg);
+     }
+ 
+     const std::weak_ptr<server::Server::Pvt> server;
+@@ -167,7 +168,7 @@
      chan->statRx += rxlen;
  
      auto op(std::make_shared<ServerIntrospect>(chan, ioid));
@@ -2145,7 +2157,7 @@ diff --git a/src/serverproxy.cpp b/src/serverproxy.cpp
 new file mode 100644
 --- /dev/null
 +++ b/src/serverproxy.cpp
-@@ -0,0 +1,398 @@
+@@ -0,0 +1,399 @@
 +/**
 + * Copyright - See the COPYRIGHT that is included with this distribution.
 + * pvxs is distributed subject to a Software License Agreement found
@@ -2156,7 +2168,6 @@ new file mode 100644
 +#include "serverconn.h"
 +
 +namespace pvxs { namespace impl {
-+DEFINE_LOGGER(proxysetup, "pvxs.tcp.setup");
 +
 +namespace {
 +
@@ -2284,8 +2295,9 @@ new file mode 100644
 +        auto serv = server.lock();
 +        if(!serv)
 +            return;
-+        serv->acceptor_loop.call([this, &proto, &status]() {
-+            if(auto oper = op.lock()) {
++        auto weak = op;
++        serv->acceptor_loop.dispatch([weak, proto, status]() {
++            if(auto oper = weak.lock()) {
 +                if(oper->state!=ServerOp::Creating)
 +                    return;
 +                oper->putType = Value::Helper::type(proto.put);
@@ -2334,7 +2346,8 @@ new file mode 100644
 +        if(auto serv = server.lock())
 +            serv->acceptor_loop.call([this, &fn]() {
 +                if(auto oper = op.lock())
-+                    oper->onClose = std::move(fn);
++                    if(oper->state!=ServerOp::Dead)
++                        oper->onClose = std::move(fn);
 +            });
 +    }
 +    void logRemote(Level lvl, const std::string& msg) override final { doLogRemote(this, lvl, msg); }
@@ -2547,7 +2560,7 @@ new file mode 100644
 diff --git a/test/Makefile b/test/Makefile
 --- a/test/Makefile
 +++ b/test/Makefile
-@@ -70,6 +70,14 @@
+@@ -76,6 +76,14 @@
  TESTPROD_HOST += testinfo
  testinfo_SRCS += testinfo.cpp
  TESTS += testinfo
@@ -2591,7 +2604,7 @@ diff --git a/test/testproxyclient.cpp b/test/testproxyclient.cpp
 new file mode 100644
 --- /dev/null
 +++ b/test/testproxyclient.cpp
-@@ -0,0 +1,505 @@
+@@ -0,0 +1,540 @@
 +/** Regression coverage for client admission hooks and manual RPC. */
 +#define PVXS_ENABLE_EXPERT_API
 +#include <atomic>
@@ -2803,6 +2816,40 @@ new file mode 100644
 +    testTrue(bool(cli.info("value").exec()->wait(5.0)));
 +    testEq(source->executions.load(), 0u);
 +    testEq(guards.load(), 0u);
++}
++
++// A synchronous cancel from inside a callback must keep its captures alive
++// until it returns.  Delay INIT until enqueueing the execution and handle.
++void cancelFromProxyCallback(bool duringInit) {
++    auto source=std::make_shared<DelayedProxySource>();
++    auto serv=server::Config::isolated().build().addSource("self-cancel", source).start();
++    auto cli=serv.clientConfig().build();
++    epicsEvent returned, completed;
++    client::Result result;
++    std::shared_ptr<client::ProxyOperation> op;
++    auto token=std::make_shared<int>(1);
++    std::weak_ptr<int> lifetime(token);
++    auto cancel=[&]() {
++        testTrue(op->cancel());
++        testFalse(lifetime.expired());
++        returned.signal();
++    };
++    auto builder=cli.proxy("value", ProxyKind::Process);
++    if(duringInit)
++        builder.onInit([&, token](const ProxyPrototype&) { cancel(); });
++    else
++        builder.beforeSend([&, token]() { cancel(); });
++    op=builder.exec();
++    token.reset();
++    op->execute(ProxyRequest{}, [&](client::Result&& r) { result=std::move(r); completed.signal(); });
++    testOk1(source->setup.wait(5.0));
++    source->held->connect(ProxyPrototype{});
++    source->held.reset();
++    testOk1(returned.wait(5.0));
++    testOk1(completed.wait(5.0));
++    testThrows<client::Interrupted>([&]() { result(); });
++    testTrue(bool(cli.info("value").exec()->wait(5.0)));
++    testEq(source->executions.load(), 0u);
 +}
 +
 +void localMonitorOverrun() {
@@ -3092,6 +3139,7 @@ new file mode 100644
 +    guardedIO(); manualRPC(); busyRPC();
 +    deniedProcessGet(); noReplay(0); noReplay(1); noReplay(2);
 +    defaultGetRetry(); cancelDeferredProxy(); localMonitorOverrun();
++    cancelFromProxyCallback(true); cancelFromProxyCallback(false);
 +    nativeStatus(); nativeMonitorStatus();
 +    proxyCallbackOnce(); proxyDeltaCaches(); monitorPauseAsync();
 +    cleanup_for_valgrind();

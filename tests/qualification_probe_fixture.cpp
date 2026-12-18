@@ -36,6 +36,14 @@ int main(int argc, char** argv) {
   string("backend:health", "1/1 connected"); string("config:lastStatus", "generation 1 active"); string("config:lastError", "");
   auto generation = nt::NTScalar{TypeCode::Int64}.create(); generation["value"] = int64_t(1);
   add("SYS:qualification:config:generation", generation);
+  auto reload = server::SharedPV::buildMailbox();
+  if (!(argc > 1 && std::string(argv[1]) == "--writable")) {
+    reload.onPut([](server::SharedPV&, std::unique_ptr<server::ExecOp>&& op, Value&&) {
+      op->error("access denied");
+    });
+  }
+  reload.open(generation);
+  server.addPV("SYS:qualification:config:reload", reload);
   auto ready = nt::NTScalar{TypeCode::Bool}.create(); ready["value"] = true;
   add("SYS:qualification:ready", ready);
   auto sources = TypeDef(TypeCode::Struct, {

@@ -2,7 +2,7 @@
 #include "redis_pvxs_ioc/access_control.h"
 #include "redis_pvxs_ioc/pv_registry.h"
 #include "audit_trail.h"
-#include <asLib.h>
+#include <atomic>
 #include <cassert>
 #include <chrono>
 #include <condition_variable>
@@ -130,7 +130,11 @@ int main(int argc, char** argv) {
   const auto writePolicy = [&](const char* rights) { std::ofstream(policy) << "ASG(CONTROL) { RULE(0, " << rights << ") }\n"; };
   writePolicy("WRITE");
   AccessConfig config; config.enabled = true; config.file = policy.string();
-  auto access = std::make_shared<AccessController>(config);
+  std::atomic<bool> resolves{true};
+  auto access = std::make_shared<AccessController>(config, [&](const std::string& name) {
+    assert(name == "station.example");
+    return resolves ? "127.0.0.1" : "";
+  });
   assert(access->start({"CONTROL"}, error));
   auto secured = runtime("RPC:secured", "Wait");
   access->addPV("RPC:secured", secured->sharedPV(), {"CONTROL", 0});
@@ -148,9 +152,10 @@ int main(int argc, char** argv) {
   const auto deniedBeforeDispatch = access->status().operationsDenied;
 
   // A TRAPWRITE call admitted before a rights change and refused at dispatch
-  // keeps its audit id. Revoking in Base clears cached rights without running
-  // the channel close that would otherwise cancel the queued call.
-  std::ofstream(policy) << "ASG(CONTROL) { RULE(1, WRITE, TRAPWRITE) }\n";
+  // keeps its audit id. A staged DNS revocation clears rights before the
+  // deferred channel close can cancel the queued call.
+  std::ofstream(policy) << "HAG(stations) { station.example }\n"
+                           "ASG(CONTROL) { RULE(1, WRITE, TRAPWRITE) { HAG(stations) } }\n";
   assert(access->reload("trap", error));
   {
     CapturedStderr captured;
@@ -159,7 +164,9 @@ int main(int argc, char** argv) {
     eventually([&] { return count("started") == 8; });
     auto refusedOp = call("RPC:secured", 0, "refused", refused);
     eventually([&] { return queue->stats().queued == 1; });
-    assert(asInitMem("ASG(CONTROL) { RULE(1, READ) }\n", nullptr) == 0);
+    resolves = false;
+    auto prepared = access->prepareConfiguration(config, {"CONTROL"});
+    assert(access->activateConfiguration(prepared, error));
     holding.wait(); refused.wait();
     const auto records = auditRecords(captured.finish());
     assert(holding.error.empty() && refused.error.find("no longer authorized") != std::string::npos);
@@ -169,6 +176,7 @@ int main(int argc, char** argv) {
       if (record.phase == "authorization" && record.result == "allowed") admitted = record.id;
     assert(deniedAtDispatch(records, admitted, "rpc"));
     assert(access->status().operationsDenied == deniedBeforeDispatch + 1);
+    access->finishConfiguration();
   }
 
   Completion shuttingDown;

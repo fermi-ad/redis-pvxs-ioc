@@ -5,16 +5,22 @@
 #include "redis_pvxs_ioc/access_control.h"
 
 #include <algorithm>
+#include <arpa/inet.h>
 #include <cctype>
+#include <charconv>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <ctime>
 #include <fstream>
 #include <functional>
+#include <future>
 #include <iomanip>
 #include <map>
 #include <mutex>
+#include <netdb.h>
+#include <optional>
+#include <shared_mutex>
 #include <sstream>
 #include <stdexcept>
 #include <unordered_map>
@@ -36,6 +42,12 @@ constexpr uint8_t kWrite = 0x02u;
 constexpr uint8_t kTrapWrite = 0x04u;
 constexpr size_t kMaxRawPolicyBytes = 1024u * 1024u;
 constexpr size_t kMaxExpandedPolicyBytes = 4u * 1024u * 1024u;
+constexpr auto kHagInterval = std::chrono::seconds(60);
+
+// asInitMem sets a process-wide input pointer before Base takes its lock.
+// The public asCheck* macros also read the client directly. Protect both
+// against concurrent loads. Never hold this lock during DNS or channel close.
+std::mutex baseMutex;
 
 std::string readTextFile(const std::string& path) {
   std::ifstream input(path, std::ios::binary);
@@ -116,6 +128,7 @@ struct Token {
   size_t line = 1;
   size_t column = 1;
   bool quoted = false;
+  size_t offset = 0;
 };
 
 std::vector<Token> tokenizeAcf(const std::string& text) {
@@ -142,6 +155,7 @@ std::vector<Token> tokenizeAcf(const std::string& text) {
       continue;
     }
     if (ch == '"') {
+      const auto start = index;
       const size_t startLine = line;
       const size_t startColumn = column;
       std::string value;
@@ -160,6 +174,7 @@ std::vector<Token> tokenizeAcf(const std::string& text) {
           value.push_back(current);
           escaped = false;
         } else if (current == '\\') {
+          value.push_back(current);  // Base retains escapes in quoted names.
           escaped = true;
         } else if (current == '"') {
           closed = true;
@@ -173,7 +188,7 @@ std::vector<Token> tokenizeAcf(const std::string& text) {
         error << "ACF " << startLine << ":" << startColumn << ": unterminated string";
         throw std::runtime_error(error.str());
       }
-      tokens.push_back({value, startLine, startColumn, true});
+      tokens.push_back({value, startLine, startColumn, true, start});
       continue;
     }
     if (ch != '(' && ch != ')' && ch != '{' && ch != '}' && ch != ',') {
@@ -187,11 +202,11 @@ std::vector<Token> tokenizeAcf(const std::string& text) {
         ++index;
         ++column;
       }
-      tokens.push_back({text.substr(start, index - start), line, startColumn});
+      tokens.push_back({text.substr(start, index - start), line, startColumn, false, start});
       continue;
     }
     if (ch == '(' || ch == ')' || ch == '{' || ch == '}' || ch == ',') {
-      tokens.push_back({std::string(1, ch), line, column});
+      tokens.push_back({std::string(1, ch), line, column, false, index});
     }
     ++index;
     ++column;
@@ -212,15 +227,94 @@ std::string upper(std::string text) {
   throw std::runtime_error(error.str());
 }
 
+using GroupMembers = std::map<std::string, std::set<std::string>>;
+
+struct HostGroup {
+  std::string name;
+  size_t begin, end;  // Body span in the expanded operator policy.
+  std::set<std::string> addresses, names;
+};
+
+struct WriteRule {
+  int level;
+  bool trap = false;
+  std::vector<std::string> users, hosts;
+};
+
+struct PreparedPolicy {
+  std::string raw, expanded, fingerprint;
+  std::set<std::string> groups;
+  std::vector<HostGroup> hosts;
+  GroupMembers users;
+  std::map<std::string, std::vector<WriteRule>> writes;
+  bool dynamic = false;
+};
+
+std::string ipv4Text(const in_addr& address) {
+  char text[INET_ADDRSTRLEN]{};
+  return inet_ntop(AF_INET, &address, text, sizeof(text)) ? text : "";
+}
+
+std::string resolveHost(const std::string& host) {
+  addrinfo hints{};
+  hints.ai_family = AF_INET;
+  addrinfo* result = nullptr;
+  if (getaddrinfo(host.c_str(), nullptr, &hints, &result) != 0 || !result) return {};
+  std::unique_ptr<addrinfo, decltype(&freeaddrinfo)> guard(result, &freeaddrinfo);
+  // Base uses the first IPv4 result. Do not expand the grant to all records.
+  return ipv4Text(reinterpret_cast<const sockaddr_in*>(result->ai_addr)->sin_addr);
+}
+
+void addHost(HostGroup& group, const Token& token) {
+  auto host = token.text;
+  const auto port = host.find(':');
+  if (port != std::string::npos) {
+    // Like Base, compare only the IP part of a host:port entry.
+    unsigned number = 0;
+    const auto end = host.data() + host.size();
+    const auto parsed = std::from_chars(host.data() + port + 1, end, number);
+    if (parsed.ec != std::errc{} || parsed.ptr != end || number > 65535)
+      acfError(token, "expected an IPv4 host and optional port");
+    host.resize(port);
+  }
+  if (host.empty() || host.size() > 511u ||
+      host.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.") !=
+          std::string::npos)
+    acfError(token, "invalid HAG host");
+  // Preserve Base's decimal octets (including leading zeros) and raw
+  // unsigned IPv4 form. Neither form should ever enter the DNS queue.
+  if (host.find_first_not_of("0123456789.") == std::string::npos) {
+    const bool dotted = host.find('.') != std::string::npos;
+    uint32_t address = 0;
+    const char* cursor = host.data();
+    const auto end = cursor + host.size();
+    for (unsigned part = 0; part < (dotted ? 4u : 1u); ++part) {
+      uint32_t number = 0;
+      const auto parsed = std::from_chars(cursor, end, number);
+      if (parsed.ec != std::errc{} || (dotted && number > 255u) ||
+          (dotted && part < 3u ? parsed.ptr == end || *parsed.ptr != '.' : parsed.ptr != end))
+        acfError(token, "invalid HAG IPv4 address");
+      address = (address << 8) | number;
+      cursor = parsed.ptr == end ? end : parsed.ptr + 1;
+    }
+    in_addr numeric{};
+    numeric.s_addr = htonl(address);
+    group.addresses.insert(ipv4Text(numeric));
+  } else {
+    group.names.insert(std::move(host));
+  }
+}
+
 class AcfSubsetParser {
 public:
-  explicit AcfSubsetParser(const std::string& text) : tokens_(tokenizeAcf(text)) {}
+  explicit AcfSubsetParser(PreparedPolicy& policy)
+      : policy_(policy), tokens_(tokenizeAcf(policy.expanded)) {}
 
   std::set<std::string> parse() {
     std::set<std::string> groups;
     while (!done()) {
       rejectDeferred(peek());
-      const auto keyword = upper(peek().text);
+      const auto& keyword = peek().text;
       if (keyword == "UAG" || keyword == "HAG") {
         parseNamedList(keyword);
       } else if (keyword == "ASG") {
@@ -230,13 +324,6 @@ public:
         }
       } else {
         acfError(peek(), "unknown top-level construct '" + peek().text + "'");
-      }
-    }
-    for (const auto& reference : references_) {
-      const auto& definitions = reference.kind == "UAG" ? uags_ : hags_;
-      if (definitions.count(reference.name) == 0u) {
-        acfError(reference.token,
-                 reference.kind + " references undefined group '" + reference.name + "'");
       }
     }
     groups.insert("DEFAULT");
@@ -258,7 +345,7 @@ private:
   }
 
   void expect(const std::string& text) {
-    if (peek().text != text) acfError(peek(), "expected '" + text + "'");
+    if (peek().quoted || peek().text != text) acfError(peek(), "expected '" + text + "'");
     ++position_;
   }
 
@@ -285,7 +372,7 @@ private:
   std::vector<std::string> callNames(const std::string& keyword) {
     const auto actual = take();
     rejectDeferred(actual);
-    if (actual.quoted || upper(actual.text) != keyword) {
+    if (actual.quoted || actual.text != keyword) {
       acfError(actual, "expected " + keyword);
     }
     expect("(");
@@ -312,29 +399,41 @@ private:
     if (!definitions.insert(definition).second) {
       acfError(tokens_[position_ - 1u], "duplicate " + keyword + " '" + definition + "'");
     }
-    expect("{");
-    if (peek().text != "}") {
-      while (true) {
-        name();
-        if (peek().text == "}") break;
-        expect(",");
-      }
+    if (keyword == "HAG" && (done() || peek().text != "{")) {
+      const auto offset = tokens_[position_ - 1u].offset + 1u;
+      policy_.hosts.push_back({definition, offset, offset, {}, {}});
+      return;
     }
+    HostGroup group{definition, peek().offset, 0u, {}, {}};
+    expect("{");
+    while (true) {
+      const auto member = name();
+      if (keyword == "HAG") addHost(group, member);
+      else policy_.users[definition].insert(member.text);
+      if (peek().text == "}") break;
+      expect(",");
+    }
+    group.end = peek().offset + 1u;
     expect("}");
+    if (keyword == "HAG") {
+      if (!group.names.empty()) policy_.dynamic = true;
+      policy_.hosts.emplace_back(std::move(group));
+    }
   }
 
   std::string parseAsg() {
     const auto group = definitionName("ASG");
     expect("{");
-    while (peek().text != "}") parseRule();
+    if (peek().text == "}") acfError(peek(), "empty ASG body");
+    while (peek().text != "}") parseRule(group);
     expect("}");
     return group;
   }
 
-  void parseRule() {
+  void parseRule(const std::string& group) {
     const auto rule = take();
     rejectDeferred(rule);
-    if (rule.quoted || upper(rule.text) != "RULE") {
+    if (rule.quoted || rule.text != "RULE") {
       acfError(rule, "only RULE is supported inside ASG");
     }
     expect("(");
@@ -344,66 +443,56 @@ private:
     }
     expect(",");
     const auto permission = name();
-    const auto permissionName = permission.quoted ? std::string{} : upper(permission.text);
+    const auto permissionName = permission.quoted ? std::string{} : permission.text;
     if (permissionName != "NONE" && permissionName != "READ" && permissionName != "WRITE") {
       acfError(permission, "RULE permission must be NONE, READ, or WRITE");
     }
+    WriteRule write{level.text == "0" ? 0 : 1, false, {}, {}};
     if (peek().text == ",") {
       take();
       const auto trap = name();
-      const auto trapName = trap.quoted ? std::string{} : upper(trap.text);
+      const auto trapName = trap.quoted ? std::string{} : trap.text;
       if (trapName != "TRAPWRITE" && trapName != "NOTRAPWRITE") {
         acfError(trap, "RULE option must be TRAPWRITE or NOTRAPWRITE");
       }
+      write.trap = trapName == "TRAPWRITE";
     }
     expect(")");
-    if (done() || peek().text != "{") return;
-    take();
-    while (peek().text != "}") {
-      rejectDeferred(peek());
-      const auto condition = upper(peek().text);
-      if (condition != "UAG" && condition != "HAG") {
-        acfError(peek(), "only UAG and HAG conditions are supported in RULE");
+    if (!done() && peek().text == "{") {
+      expect("{");
+      if (peek().text == "}") acfError(peek(), "empty RULE body");
+      while (peek().text != "}") {
+        rejectDeferred(peek());
+        const auto condition = peek().text;
+        if (condition != "UAG" && condition != "HAG") {
+          acfError(peek(), "only UAG and HAG conditions are supported in RULE");
+        }
+        const auto token = peek();
+        const auto& definitions = condition == "UAG" ? uags_ : hags_;
+        for (const auto& referenced : callNames(condition)) {
+          if (!definitions.count(referenced))
+            acfError(token, condition + " references undefined group '" + referenced + "'");
+          (condition == "UAG" ? write.users : write.hosts).push_back(referenced);
+        }
       }
-      const auto token = peek();
-      for (const auto& referenced : callNames(condition)) {
-        references_.push_back({condition, referenced, token});
-      }
+      expect("}");
     }
-    expect("}");
+    if (permissionName == "WRITE") policy_.writes[group].push_back(std::move(write));
   }
 
+  PreparedPolicy& policy_;
   std::vector<Token> tokens_;
   size_t position_ = 0u;
   std::set<std::string> uags_;
   std::set<std::string> hags_;
-  struct Reference {
-    std::string kind;
-    std::string name;
-    Token token;
-  };
-  std::vector<Reference> references_;
-};
-
-std::set<std::string> inspectAcf(const std::string& text) {
-  return AcfSubsetParser(text).parse();
-}
-
-struct PreparedPolicy {
-  std::string raw;
-  std::string rawFingerprint;
-  std::string expanded;
-  std::string fingerprint;
-  std::set<std::string> groups;
 };
 
 PreparedPolicy preparePolicy(const AccessConfig& config,
                              const std::set<std::string>& requiredAsgs) {
   PreparedPolicy prepared;
   prepared.raw = config.file.empty() ? "ASG(DEFAULT) { RULE(0, READ) }\n" : readTextFile(config.file);
-  prepared.rawFingerprint = fingerprint(prepared.raw);
   prepared.expanded = expandMacros(prepared.raw, config.macros);
-  prepared.groups = inspectAcf(prepared.expanded);
+  prepared.groups = AcfSubsetParser(prepared).parse();
   for (const auto& asg : requiredAsgs) {
     if (prepared.groups.count(asg) == 0u) {
       throw std::runtime_error("ACF does not define required ASG '" + asg + "'");
@@ -411,6 +500,85 @@ PreparedPolicy preparePolicy(const AccessConfig& config,
   }
   prepared.fingerprint = fingerprint(prepared.expanded);
   return prepared;
+}
+
+struct ResolvedPolicy {
+  std::shared_ptr<const PreparedPolicy> source;
+  std::string effective;
+  GroupMembers hosts;
+  std::set<std::string> unresolved;
+
+  // Only Base grants access. For an identity it authorized, retrieve the
+  // first matching WRITE rule's audit option without reading private fields.
+  bool trapWrite(const AccessAssignment& assignment, const std::string& user,
+                 const std::string& host) const {
+    const auto matches = [](const std::vector<std::string>& names, const GroupMembers& groups,
+                            const std::string& value) {
+      return names.empty() || std::any_of(names.begin(), names.end(), [&](const auto& name) {
+        const auto group = groups.find(name);
+        return group != groups.end() && group->second.count(value) != 0;
+      });
+    };
+    const auto rules = source->writes.find(assignment.asg);
+    if (rules != source->writes.end()) {
+      for (const auto& rule : rules->second) {
+        if (assignment.asl <= rule.level && matches(rule.users, source->users, user) &&
+            matches(rule.hosts, hosts, host)) return rule.trap;
+      }
+    }
+    return true; // Preserve audit coverage if Base reports an unexpected grant.
+  }
+};
+
+using PolicyPtr = std::shared_ptr<const ResolvedPolicy>;
+using CancelLookup = std::shared_ptr<std::atomic<bool>>;
+
+PolicyPtr resolvePolicy(std::shared_ptr<const PreparedPolicy> policy,
+                        const AccessController::HostResolver& resolver,
+                        const CancelLookup& cancelled = {}) {
+  auto result = std::make_shared<ResolvedPolicy>();
+  result->source = policy;
+  std::map<std::string, std::string> answers;
+  size_t offset = 0;
+  for (const auto& group : policy->hosts) {
+    if (cancelled && cancelled->load()) return {};
+    auto& members = result->hosts[group.name];
+    members = group.addresses;
+    for (const auto& name : group.names) {
+      const auto inserted = answers.try_emplace(name);
+      auto& address = inserted.first->second;
+      if (inserted.second) {
+        if (cancelled && cancelled->load()) return {};
+        try { address = resolver(name); }
+        catch (const std::exception&) { address.clear(); }
+        if (cancelled && cancelled->load()) return {};
+        in_addr numeric{};
+        if (inet_pton(AF_INET, address.c_str(), &numeric) != 1 || address != ipv4Text(numeric)) {
+          address.clear();
+          result->unresolved.insert(name);
+        }
+      }
+      if (!address.empty()) members.insert(address);
+    }
+    // Rewrite only the parsed HAG definition body. The bare header declares
+    // an empty group in Base. Removing the RULE condition would grant access.
+    result->effective.append(policy->expanded, offset, group.begin - offset);
+    if (!members.empty()) {
+      for (const auto& address : members) {
+        result->effective += (address == *members.begin() ? '{' : ',');
+        result->effective += address;
+      }
+      result->effective += '}';
+    }
+    offset = group.end;
+  }
+  result->effective.append(policy->expanded, offset);
+  return result;
+}
+
+PolicyPtr loadPolicy(const AccessConfig& config, const std::set<std::string>& requiredAsgs,
+                     const AccessController::HostResolver& resolver) {
+  return resolvePolicy(std::make_shared<PreparedPolicy>(preparePolicy(config, requiredAsgs)), resolver);
 }
 
 std::string clientHost(const std::string& peer) {
@@ -428,6 +596,11 @@ std::string clientHost(const std::string& peer) {
 }
 
 std::vector<std::string> clientUsers(const pvxs::server::ClientCredentials& credentials) {
+  // Base and the system role lookup accept C strings. Reject an identity
+  // that would be truncated before either lookup.
+  if (credentials.account.find('\0') != std::string::npos ||
+      credentials.method.find('\0') != std::string::npos ||
+      credentials.peer.find('\0') != std::string::npos) return {};
   std::vector<std::string> users;
   if (credentials.method == "ca") {
     const auto slash = credentials.account.find_last_of('/');
@@ -435,7 +608,10 @@ std::vector<std::string> clientUsers(const pvxs::server::ClientCredentials& cred
   } else {
     users.push_back(credentials.method + "/" + credentials.account);
   }
-  for (const auto& role : credentials.roles()) users.push_back("role/" + role);
+  for (const auto& role : credentials.roles()) {
+    if (role.find('\0') != std::string::npos) return {};
+    users.push_back("role/" + role);
+  }
   return users;
 }
 
@@ -521,12 +697,14 @@ struct CloseHandle {
 }  // namespace
 
 struct AccessController::Impl : public std::enable_shared_from_this<AccessController::Impl> {
-  explicit Impl(AccessConfig initial)
-      : config(std::move(initial)), registry(std::make_shared<PVRegistry>()) {}
+  Impl(AccessConfig initial, HostResolver resolve)
+      : config(std::move(initial)), registry(std::make_shared<PVRegistry>()),
+        resolver(std::move(resolve)) {}
 
   AccessConfig config;
   mutable std::mutex mutex;
   std::mutex reloadMutex;
+  std::shared_mutex writeGate;
   std::shared_ptr<PVRegistry> registry;
   std::unordered_map<std::string, std::shared_ptr<AccessMember>> members;
   std::vector<std::weak_ptr<ChannelState>> dirty;
@@ -542,32 +720,37 @@ struct AccessController::Impl : public std::enable_shared_from_this<AccessContro
   std::atomic<uint64_t> denialLogsSuppressed{0};
   std::string lastStatus = "initializing";
   std::string lastError;
-  std::string policyFingerprint;
-  std::string activePolicy;
+  const HostResolver resolver;
+  PolicyPtr active;
+  // Serialized by reloadMutex. The internal revision never rolls back.
+  uint64_t revision = 0, resolvingRevision = 0;
+  std::future<PolicyPtr> resolving;
+  CancelLookup cancelLookup;
+  std::chrono::steady_clock::time_point nextLookup{};
+  std::atomic<uint64_t> hagRefreshes{0}, hagChanges{0};
   AccessConfig previousConfig;
   std::set<std::string> previousConfiguredAsgs;
-  std::string previousPolicy;
-  std::string previousPolicyFingerprint;
-  std::string previousRaw;
+  std::shared_ptr<const PreparedPolicy> previousPolicy;
   uint64_t previousGeneration = 0u;
-  bool hasPreviousPolicy = false;
   std::string watchStatus = "disabled";
   std::string pendingTrigger;
   std::chrono::steady_clock::time_point lastMaintenance{};
   std::chrono::steady_clock::time_point lastWatchPoll{};
   std::chrono::steady_clock::time_point watchCandidateSince{};
-  std::string observedRaw;
   std::string watchCandidateRaw;
   std::string watchLastAttemptRaw;
   bool watchMissingReported = false;
   std::set<std::string> configuredAsgs;
 
+  bool install(const PolicyPtr& policy, std::string& error, std::optional<uint64_t> newGeneration);
+  void refreshHosts(std::chrono::steady_clock::time_point now);
   bool reloadLocked(const std::string& trigger,
                     const AccessConfig& configSnapshot,
                     const std::set<std::string>& requiredAsgs,
                     std::string& error);
-  void markDirty(const std::shared_ptr<ChannelState>& state);
+  void markDirty(const std::weak_ptr<ChannelState>& state);
   void drainDirty();
+  void collectClientsLocked(std::vector<std::shared_ptr<ChannelState>>& live);
   void recomputeAllClients();
   // id is the admitted operation's audit id for a dispatch-time denial; zero
   // for requests refused at admission, which were never assigned one.
@@ -582,6 +765,7 @@ namespace {
 class AccessMember {
 public:
   explicit AccessMember(AccessAssignment value) : assignment(std::move(value)) {
+    std::lock_guard<std::mutex> guard(baseMutex);
     if (asAddMember(&member, assignment.asg.c_str()) != 0 || !member) {
       throw std::runtime_error("failed to add access member for ASG '" + assignment.asg + "'");
     }
@@ -589,6 +773,7 @@ public:
 
   ~AccessMember() {
     if (member) {
+      std::lock_guard<std::mutex> guard(baseMutex);
       const auto status = asRemoveMember(&member);
       if (status != 0) {
         std::fprintf(stderr, "[redis-pvxs-ioc] access member cleanup failed for ASG %s: %s\n",
@@ -604,8 +789,17 @@ public:
     clients.emplace_back(state);
   }
 
-  void closeClients();
-  std::vector<std::shared_ptr<ChannelState>> liveClients();
+  void appendClients(std::vector<std::shared_ptr<ChannelState>>& live) {
+    std::lock_guard<std::mutex> guard(mutex);
+    for (auto it = clients.begin(); it != clients.end();) {
+      if (auto state = it->lock()) {
+        live.emplace_back(std::move(state));
+        ++it;
+      } else {
+        it = clients.erase(it);
+      }
+    }
+  }
 
   AccessAssignment assignment;
   ASMEMBERPVT member = nullptr;
@@ -624,6 +818,7 @@ public:
         users(clientUsers(credentials)), closer(std::make_shared<CloseHandle>()) {}
 
   ~ChannelState() {
+    std::lock_guard<std::mutex> guard(baseMutex);
     for (auto& client : clients) {
       if (client) asRemoveClient(&client);
     }
@@ -631,6 +826,7 @@ public:
   }
 
   void initialize() {
+    std::lock_guard<std::mutex> guard(baseMutex);
     clients.resize(users.size(), nullptr);
     for (size_t index = 0; index < users.size(); ++index) {
       if (asAddClient(&clients[index], member->member, member->assignment.asl,
@@ -644,7 +840,7 @@ public:
         throw std::runtime_error("failed to register access callback");
       }
     }
-    recompute(false);
+    recomputeLocked();
     initialized.store(true, std::memory_order_release);
     member->addClient(shared_from_this());
     owner.activeClients.fetch_add(1u, std::memory_order_relaxed);
@@ -653,20 +849,41 @@ public:
 
   uint8_t loadRights() const { return rights.load(std::memory_order_acquire); }
   std::pair<uint8_t, uint64_t> admission() {
+    std::shared_lock<std::shared_mutex> policy(owner.writeGate);
     std::lock_guard<std::mutex> fence(dispatchFence);
     return {rights.load(std::memory_order_acquire), rightsEpoch.load(std::memory_order_acquire)};
   }
 
-  void recompute(bool closeOnChange) {
+  uint8_t calculateRightsLocked(const ResolvedPolicy& policy) const {
     uint8_t next = 0u;
-    for (auto client : clients) {
+    for (size_t index = 0; index < clients.size(); ++index) {
+      const auto client = clients[index];
       if (asCheckGet(client)) next |= kRead;
       if (asCheckPut(client)) {
         next |= kWrite;
-        const auto* raw = static_cast<const ASGCLIENT*>(client);
-        if (raw->trapMask) next |= kTrapWrite;
+        if (policy.trapWrite(member->assignment, users[index], host)) next |= kTrapWrite;
       }
     }
+    return next;
+  }
+
+  // Base calls accessChanged for a grant change only. A different WRITE
+  // rule can change the audit option while retaining the same grant.
+  // Both writeGate and baseMutex are held until publication completes.
+  void refreshAuditLocked(const ResolvedPolicy& policy) {
+    const auto current = loadRights();
+    if (!(current & kWrite)) return; // A callback already invalidated changed grants.
+    const auto next = calculateRightsLocked(policy);
+    if (current == next) return;
+    std::lock_guard<std::mutex> fence(dispatchFence);
+    rightsBeforeChange.store(current, std::memory_order_release);
+    rights.store(next, std::memory_order_release);
+    ++rightsEpoch;
+    owner.recomputeNeeded = true; // Retry deferred channel close if cleanup is interrupted.
+  }
+
+  bool recomputeLocked() {
+    const auto next = calculateRightsLocked(*owner.active);
     uint8_t current;
     {
       std::lock_guard<std::mutex> fence(dispatchFence);
@@ -676,10 +893,16 @@ public:
     dirty.store(false, std::memory_order_release);
     const auto callbackPrior = rightsBeforeChange.exchange(0u, std::memory_order_acq_rel);
     const auto prior = callbackPrior != 0u ? callbackPrior : current;
-    if (closeOnChange && prior != next) {
-      owner.rightsChanges.fetch_add(1u, std::memory_order_relaxed);
-      closer->close();
+    return prior != next;
+  }
+
+  void recompute() {
+    {
+      std::lock_guard<std::mutex> guard(baseMutex);
+      if (!recomputeLocked()) return;
     }
+    owner.rightsChanges.fetch_add(1u, std::memory_order_relaxed);
+    closer->close();
   }
 
   static void accessChanged(ASCLIENTPVT client, asClientStatus status) {
@@ -696,7 +919,7 @@ public:
     if (!self->initialized.load(std::memory_order_acquire)) return;
     if (!self->dirty.exchange(true, std::memory_order_acq_rel)) {
       try {
-        self->owner.markDirty(self->shared_from_this());
+        self->owner.markDirty(self->weak_from_this());
       } catch (...) {
         // Never unwind a C access-library callback after policy activation.
         self->owner.recomputeNeeded = true;
@@ -726,27 +949,6 @@ public:
   std::atomic<bool> initialized{false};
   bool counted = false;
 };
-
-void AccessMember::closeClients() {
-  const auto live = liveClients();
-  for (const auto& state : live) state->closer->close();
-}
-
-std::vector<std::shared_ptr<ChannelState>> AccessMember::liveClients() {
-  std::vector<std::shared_ptr<ChannelState>> live;
-  {
-    std::lock_guard<std::mutex> guard(mutex);
-    for (auto it = clients.begin(); it != clients.end();) {
-      if (auto state = it->lock()) {
-        live.emplace_back(std::move(state));
-        ++it;
-      } else {
-        it = clients.erase(it);
-      }
-    }
-  }
-  return live;
-}
 
 struct AccessOperation {
   std::shared_ptr<ChannelState> state;
@@ -823,6 +1025,8 @@ public:
     return false;
   }
   bool commit(const std::function<bool()>& action) noexcept override {
+    std::shared_lock<std::shared_mutex> policy(state_->owner.writeGate, std::try_to_lock);
+    if (!policy.owns_lock()) return false;
     std::unique_lock<std::mutex> fence(state_->dispatchFence, std::try_to_lock);
     return fence.owns_lock() && state_->rightsEpoch.load(std::memory_order_acquire) == admittedEpoch_ &&
         (state_->loadRights() & kWrite) != 0u && authorizeWriteCommit(*target_, action);
@@ -1057,7 +1261,7 @@ bool authorizeWriteCommit(pvxs::server::ExecOp& operation,
   catch (...) { return false; }
 }
 
-void AccessController::Impl::markDirty(const std::shared_ptr<ChannelState>& state) {
+void AccessController::Impl::markDirty(const std::weak_ptr<ChannelState>& state) {
   std::lock_guard<std::mutex> guard(mutex);
   dirty.emplace_back(state);
 }
@@ -1070,21 +1274,27 @@ void AccessController::Impl::drainDirty() {
     pending.swap(dirty);
   }
   for (const auto& weak : pending) {
-    if (const auto state = weak.lock()) state->recompute(true);
+    if (const auto state = weak.lock()) state->recompute();
   }
 }
 
+void AccessController::Impl::collectClientsLocked(std::vector<std::shared_ptr<ChannelState>>& live) {
+  // baseMutex excludes new registrations. Reserve before locking any weak
+  // reference so a final ChannelState destructor never runs under baseMutex.
+  live.reserve(activeClients.load());
+  for (const auto& entry : members) entry.second->appendClients(live);
+}
+
 void AccessController::Impl::recomputeAllClients() {
-  std::vector<std::shared_ptr<AccessMember>> currentMembers;
+  std::vector<std::shared_ptr<ChannelState>> live;
   {
+    std::lock_guard<std::mutex> access(baseMutex);
     std::lock_guard<std::mutex> guard(mutex);
-    currentMembers.reserve(members.size());
-    for (const auto& entry : members) currentMembers.push_back(entry.second);
+    collectClientsLocked(live);
     dirty.clear();
+    recomputeNeeded = false;
   }
-  for (const auto& member : currentMembers) {
-    for (const auto& state : member->liveClients()) state->recompute(true);
-  }
+  for (const auto& state : live) state->recompute();
 }
 
 void AccessController::Impl::recordDenied(const ChannelState& state,
@@ -1126,13 +1336,20 @@ void AccessController::Impl::recordAudit(const ChannelState& state, uint64_t id,
 }
 
 AccessController::AccessController(AccessConfig config)
-    : impl_(std::make_shared<Impl>(std::move(config))) {}
+    : AccessController(std::move(config), resolveHost) {}
+
+AccessController::AccessController(AccessConfig config, HostResolver resolver)
+    : impl_(std::make_shared<Impl>(std::move(config), std::move(resolver))) {}
 
 AccessController::~AccessController() {
+  if (impl_->cancelLookup) impl_->cancelLookup->store(true);
   try { clearBindings(); }
   catch (const std::exception& ex) {
     std::fprintf(stderr, "[redis-pvxs-ioc] access endpoint cleanup failed: %s\n", ex.what());
   }
+  // Channels can outlive the controller. Join the remaining system lookup
+  // here, outside all locks, instead of on a transport thread at final release.
+  if (impl_->resolving.valid()) impl_->resolving.wait();
 }
 
 struct AccessController::PreparedConfiguration {
@@ -1140,10 +1357,10 @@ struct AccessController::PreparedConfiguration {
   std::unique_lock<std::mutex> serialized;
   AccessConfig config;
   std::set<std::string> requiredAsgs;
-  PreparedPolicy policy;
+  PolicyPtr policy;
   std::string status = "config reload active";
   std::string watchStatus;
-  bool policyChanged = false;
+  bool activated = false;
   explicit PreparedConfiguration(AccessController::Impl& impl)
       : owner(impl.shared_from_this()), serialized(impl.reloadMutex) {}
 };
@@ -1153,46 +1370,38 @@ std::shared_ptr<AccessController::PreparedConfiguration> AccessController::prepa
   auto result = std::make_shared<PreparedConfiguration>(*impl_);
   result->config = config;
   result->requiredAsgs = requiredAsgs;
-  result->policy = preparePolicy(config, requiredAsgs);
+  result->policy = loadPolicy(config, requiredAsgs, impl_->resolver);
   result->watchStatus = config.watch.enabled ? "watching " + config.file : "disabled";
   std::lock_guard<std::mutex> guard(impl_->mutex);
   if (config.enabled != impl_->config.enabled)
     throw std::runtime_error("access.enabled is immutable after startup");
-  result->policyChanged = result->policy.expanded != impl_->activePolicy;
   return result;
 }
 
 bool AccessController::activateConfiguration(const std::shared_ptr<PreparedConfiguration>& prepared,
                                              std::string& error) {
-  if (!prepared || prepared->owner.get() != impl_.get() || !prepared->serialized.owns_lock()) {
+  if (!prepared || prepared->activated || prepared->owner.get() != impl_.get() ||
+      !prepared->serialized.owns_lock()) {
     error = "invalid prepared access configuration";
     return false;
   }
-  if (prepared->policyChanged) {
-    const auto status = asInitMem(prepared->policy.expanded.c_str(), nullptr);
-    if (status != 0) {
-      error = std::string("ACF parse failed: ") + errSymMsg(status);
-      return false;
-    }
-  }
+  if (!impl_->install(prepared->policy, error, impl_->generation + 1u)) return false;
+  prepared->activated = true;
   // Everything after the library's successful activation is a prepared swap.
-  // Client revocation is deferred until the complete endpoint set is published.
+  // Base callbacks have revoked changed grants. Reconnect affected channels
+  // only after the complete endpoint set is published.
   {
     std::lock_guard<std::mutex> guard(impl_->mutex);
     std::swap(impl_->config, prepared->config);
     impl_->configuredAsgs.swap(prepared->requiredAsgs);
-    impl_->activePolicy.swap(prepared->policy.expanded);
-    impl_->policyFingerprint.swap(prepared->policy.fingerprint);
-    impl_->observedRaw.swap(prepared->policy.raw);
     impl_->lastStatus.swap(prepared->status);
     impl_->watchStatus.swap(prepared->watchStatus);
     impl_->lastError.clear();
     impl_->watchLastAttemptRaw.clear();
     impl_->watchCandidateRaw.clear();
     impl_->watchMissingReported = false;
-    impl_->hasPreviousPolicy = false;
+    impl_->previousPolicy.reset();
   }
-  ++impl_->generation;
   error.clear();
   return true;
 }
@@ -1208,7 +1417,6 @@ bool AccessController::start(const std::set<std::string>& requiredAsgs, std::str
     }
     impl_->configuredAsgs = requiredAsgs;
   }
-  asCheckClientIP = 1;
   return reload("startup", error);
 }
 
@@ -1216,91 +1424,126 @@ bool AccessController::reconfigure(const AccessConfig& config,
                                    const std::set<std::string>& requiredAsgs,
                                    std::string& error) {
   std::lock_guard<std::mutex> reloadGuard(impl_->reloadMutex);
-  AccessConfig previous;
-  std::set<std::string> previousAsgs;
-  std::string previousPolicy;
-  std::string previousPolicyFingerprint;
-  std::string previousRaw;
-  {
-    std::lock_guard<std::mutex> guard(impl_->mutex);
-    if (config.enabled != impl_->config.enabled) {
-      error = "access.enabled is immutable after startup";
-      return false;
-    }
-    previous = impl_->config;
-    previousAsgs = impl_->configuredAsgs;
-    previousPolicy = impl_->activePolicy;
-    previousPolicyFingerprint = impl_->policyFingerprint;
-    previousRaw = impl_->observedRaw;
-    impl_->config = config;
-    impl_->configuredAsgs = requiredAsgs;
-  }
-  if (!impl_->reloadLocked("config", config, requiredAsgs, error)) {
-    std::lock_guard<std::mutex> guard(impl_->mutex);
-    impl_->config = previous;
-    impl_->configuredAsgs = std::move(previousAsgs);
+  if (config.enabled != impl_->config.enabled) {
+    error = "access.enabled is immutable after startup";
     return false;
   }
-  {
-    std::lock_guard<std::mutex> guard(impl_->mutex);
-    impl_->previousConfig = previous;
-    impl_->previousConfiguredAsgs = std::move(previousAsgs);
-    impl_->previousPolicy = std::move(previousPolicy);
-    impl_->previousPolicyFingerprint = std::move(previousPolicyFingerprint);
-    impl_->previousRaw = std::move(previousRaw);
-    impl_->previousGeneration = impl_->generation.load(std::memory_order_relaxed) - 1u;
-    impl_->hasPreviousPolicy = true;
-  }
+  auto nextConfig = config;
+  auto nextAsgs = requiredAsgs;
+  const auto previous = impl_->active;
+  const auto generation = impl_->generation.load();
+  if (!impl_->reloadLocked("config", config, requiredAsgs, error)) return false;
+  std::lock_guard<std::mutex> guard(impl_->mutex);
+  impl_->previousConfig = std::move(impl_->config);
+  impl_->previousConfiguredAsgs = std::move(impl_->configuredAsgs);
+  impl_->previousPolicy = previous ? previous->source : nullptr;
+  impl_->previousGeneration = generation;
+  impl_->config = std::move(nextConfig);
+  impl_->configuredAsgs = std::move(nextAsgs);
   return true;
 }
 
 bool AccessController::restorePrevious(std::string& error) {
   std::lock_guard<std::mutex> reloadGuard(impl_->reloadMutex);
-  AccessConfig previousConfig;
-  std::set<std::string> previousAsgs;
-  std::string previousPolicy;
-  std::string previousFingerprint;
-  std::string previousRaw;
-  uint64_t previousGeneration = 0u;
-  {
-    std::lock_guard<std::mutex> guard(impl_->mutex);
-    if (!impl_->hasPreviousPolicy) {
-      error = "no previous access policy is available";
-      return false;
-    }
-    previousConfig = impl_->previousConfig;
-    previousAsgs = impl_->previousConfiguredAsgs;
-    previousPolicy = impl_->previousPolicy;
-    previousFingerprint = impl_->previousPolicyFingerprint;
-    previousRaw = impl_->previousRaw;
-    previousGeneration = impl_->previousGeneration;
-  }
-  const long status = asInitMem(previousPolicy.c_str(), nullptr);
-  if (status != 0) {
-    error = std::string("previous ACF restore failed: ") + errSymMsg(status);
+  if (!impl_->previousPolicy) {
+    error = "no previous access policy is available";
     return false;
   }
-  impl_->recomputeAllClients();
-  const auto restoredFingerprint = previousFingerprint;
+  // Roll back the operator policy, never an expired DNS grant.
+  const auto restored = resolvePolicy(impl_->previousPolicy, impl_->resolver);
+  if (!impl_->install(restored, error, impl_->previousGeneration)) return false;
   {
     std::lock_guard<std::mutex> guard(impl_->mutex);
-    impl_->config = std::move(previousConfig);
-    impl_->configuredAsgs = std::move(previousAsgs);
-    impl_->activePolicy = std::move(previousPolicy);
-    impl_->policyFingerprint = std::move(previousFingerprint);
-    impl_->observedRaw = std::move(previousRaw);
+    impl_->config = std::move(impl_->previousConfig);
+    impl_->configuredAsgs = std::move(impl_->previousConfiguredAsgs);
     impl_->lastStatus = "previous policy restored";
     impl_->lastError.clear();
     impl_->watchStatus = impl_->config.watch.enabled ? "watching " + impl_->config.file : "disabled";
-    impl_->hasPreviousPolicy = false;
+    impl_->previousPolicy.reset();
   }
-  impl_->generation.store(previousGeneration, std::memory_order_relaxed);
+  impl_->recomputeAllClients();
   std::fprintf(stderr,
                "[redis-pvxs-ioc] previous access policy restored generation=%llu fingerprint=%s clients=%llu\n",
-               static_cast<unsigned long long>(previousGeneration), restoredFingerprint.c_str(),
+               static_cast<unsigned long long>(impl_->previousGeneration), restored->source->fingerprint.c_str(),
                static_cast<unsigned long long>(impl_->activeClients.load(std::memory_order_relaxed)));
+  return true;
+}
+
+// All policy publication runs on the control path with reloadMutex held.
+// DNS refresh keeps the operator generation and the file watcher untouched.
+bool AccessController::Impl::install(const PolicyPtr& policy, std::string& error,
+                                     std::optional<uint64_t> newGeneration) {
+  const auto previous = active;
+  const bool changed = !previous || previous->effective != policy->effective;
+  std::vector<std::shared_ptr<ChannelState>> live;
+  {
+    // Keep admissions and dispatch checks on one side of the policy change.
+    // Transport commits use try_lock and never wait on policy activation.
+    std::unique_lock<std::shared_mutex> writes(writeGate, std::defer_lock);
+    if (changed) writes.lock();
+    std::lock_guard<std::mutex> access(baseMutex);
+    if (changed) {
+      {
+        std::lock_guard<std::mutex> guard(mutex);
+        collectClientsLocked(live);
+      }
+      asCheckClientIP = 1;
+      const auto status = asInitMem(policy->effective.c_str(), nullptr);
+      if (status != 0) {
+        error = std::string("ACF parse failed: ") + errSymMsg(status);
+        return false;
+      }
+      for (const auto& state : live) state->refreshAuditLocked(*policy);
+    }
+    std::lock_guard<std::mutex> guard(mutex);
+    active = policy;
+    if (newGeneration) {
+      if (cancelLookup) cancelLookup->store(true);
+      generation = *newGeneration;
+      ++revision;
+      nextLookup = std::chrono::steady_clock::now() + kHagInterval;
+      watchLastAttemptRaw.clear();
+      watchCandidateRaw.clear();
+      watchMissingReported = false;
+    }
+  }
+  for (const auto& name : policy->unresolved) {
+    if (!previous || !previous->unresolved.count(name))
+      std::fprintf(stderr, "[redis-pvxs-ioc] HAG host unresolved: %s\n", name.c_str());
+  }
   error.clear();
   return true;
+}
+
+void AccessController::Impl::refreshHosts(std::chrono::steady_clock::time_point now) {
+  try {
+    if (resolving.valid()) {
+      if (resolving.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return;
+      const auto updated = resolving.get();
+      cancelLookup.reset();
+      if (!updated || resolvingRevision != revision) return;
+      nextLookup = now + kHagInterval;
+      const bool changed = active->hosts != updated->hosts;
+      std::string error;
+      if (!install(updated, error, std::nullopt)) throw std::runtime_error(error);
+      if (changed) {
+        recomputeAllClients();
+        ++hagChanges;
+        std::fprintf(stderr, "[redis-pvxs-ioc] HAG membership updated generation=%llu unresolved=%zu\n",
+                     static_cast<unsigned long long>(generation.load()), updated->unresolved.size());
+      }
+      ++hagRefreshes;
+    } else if (active && active->source->dynamic && now >= nextLookup) {
+      resolvingRevision = revision;
+      // One outstanding worker owns immutable inputs only. Future destruction
+      // joins the worker. Only pump() can publish its result.
+      cancelLookup = std::make_shared<std::atomic<bool>>(false);
+      resolving = std::async(std::launch::async, resolvePolicy, active->source, resolver, cancelLookup);
+    }
+  } catch (const std::exception& ex) {
+    nextLookup = now + kHagInterval;
+    std::fprintf(stderr, "[redis-pvxs-ioc] HAG refresh failed: %s\n", ex.what());
+  }
 }
 
 bool AccessController::Impl::reloadLocked(const std::string& trigger,
@@ -1308,50 +1551,36 @@ bool AccessController::Impl::reloadLocked(const std::string& trigger,
                                           const std::set<std::string>& requiredAsgs,
                                           std::string& error) {
   try {
-    const auto prepared = preparePolicy(configSnapshot, requiredAsgs);
-    const long status = asInitMem(prepared.expanded.c_str(), nullptr);
-    if (status != 0) {
-      throw std::runtime_error(std::string("ACF parse failed: ") + errSymMsg(status));
-    }
-    recomputeAllClients();
+    const auto prepared = loadPolicy(configSnapshot, requiredAsgs, resolver);
+    auto status = trigger + " reload active";
+    auto watch = configSnapshot.watch.enabled ? "watching " + configSnapshot.file : "disabled";
+    if (!install(prepared, error, generation + 1u)) throw std::runtime_error(error);
     {
       std::lock_guard<std::mutex> guard(mutex);
-      activePolicy = prepared.expanded;
-      policyFingerprint = prepared.fingerprint;
-      observedRaw = prepared.raw;
-      watchLastAttemptRaw.clear();
-      watchMissingReported = false;
-      lastStatus = trigger + " reload active";
+      lastStatus.swap(status);
       lastError.clear();
-      watchStatus = configSnapshot.watch.enabled ? "watching " + configSnapshot.file : "disabled";
+      watchStatus.swap(watch);
+      previousPolicy.reset();
     }
-    const auto currentGeneration = generation.fetch_add(1u, std::memory_order_relaxed) + 1u;
-    std::fprintf(stderr,
-                 "[redis-pvxs-ioc] access policy active trigger=%s generation=%llu fingerprint=%s clients=%llu\n",
-                 trigger.c_str(), static_cast<unsigned long long>(currentGeneration),
-                 prepared.fingerprint.c_str(),
-                 static_cast<unsigned long long>(activeClients.load(std::memory_order_relaxed)));
-    error.clear();
-    return true;
   } catch (const std::exception& ex) {
     error = ex.what();
-    std::string activeFingerprint;
-    {
-      std::lock_guard<std::mutex> guard(mutex);
-      lastStatus = trigger + " reload failed";
-      lastError = error;
-      activeFingerprint = policyFingerprint;
-    }
+    std::lock_guard<std::mutex> guard(mutex);
+    lastStatus = trigger + " reload failed";
+    lastError = error;
     std::fprintf(stderr,
                  "[redis-pvxs-ioc] access policy reload failed trigger=%s generation=%llu "
                  "fingerprint=%s clients=%llu error=%s\n",
-                 trigger.c_str(),
-                 static_cast<unsigned long long>(generation.load(std::memory_order_relaxed)),
-                 activeFingerprint.c_str(),
-                 static_cast<unsigned long long>(activeClients.load(std::memory_order_relaxed)),
-                 error.c_str());
+                 trigger.c_str(), static_cast<unsigned long long>(generation.load()),
+                 active ? active->source->fingerprint.c_str() : "",
+                 static_cast<unsigned long long>(activeClients.load()), error.c_str());
     return false;
   }
+  recomputeAllClients();
+  std::fprintf(stderr,
+               "[redis-pvxs-ioc] access policy active trigger=%s generation=%llu fingerprint=%s clients=%llu\n",
+               trigger.c_str(), static_cast<unsigned long long>(generation.load()),
+               active->source->fingerprint.c_str(), static_cast<unsigned long long>(activeClients.load()));
+  return true;
 }
 
 bool AccessController::reload(const std::string& trigger, std::string& error) {
@@ -1371,7 +1600,7 @@ void AccessController::requestReload(const std::string& trigger) {
   impl_->pendingTrigger = trigger;
 }
 
-void AccessController::pump() {
+void AccessController::pump(std::chrono::steady_clock::time_point now) {
   std::string trigger;
   {
     std::lock_guard<std::mutex> guard(impl_->mutex);
@@ -1382,18 +1611,12 @@ void AccessController::pump() {
     reload(trigger, error);
   }
 
-  const auto now = std::chrono::steady_clock::now();
+  std::unique_lock<std::mutex> serialized(impl_->reloadMutex, std::try_to_lock);
+  if (!serialized.owns_lock() || !impl_->active) return;
+  impl_->refreshHosts(now);
   if (now - impl_->lastMaintenance >= std::chrono::seconds(1)) {
     impl_->lastMaintenance = now;
-    unsigned changed = 0u;
-    const auto status = asRefreshHag(&changed);
-    if (status != 0 && status != S_asLib_asNotActive) {
-      std::fprintf(stderr, "[redis-pvxs-ioc] HAG refresh failed: %s\n", errSymMsg(status));
-    } else if (changed != 0u) {
-      impl_->recomputeAllClients();
-    } else {
-      impl_->drainDirty();
-    }
+    impl_->drainDirty();
   }
 
   AccessConfig configSnapshot;
@@ -1409,7 +1632,7 @@ void AccessController::pump() {
     const auto raw = readTextFile(configSnapshot.file);
     const bool recoveredMissing = impl_->watchMissingReported;
     impl_->watchMissingReported = false;
-    if (raw == impl_->observedRaw) {
+    if (raw == impl_->active->source->raw) {
       {
         std::lock_guard<std::mutex> guard(impl_->mutex);
         if (recoveredMissing || impl_->lastStatus == "watch reload failed") {
@@ -1434,7 +1657,7 @@ void AccessController::pump() {
         std::chrono::milliseconds(configSnapshot.watch.settleMs)) {
       impl_->watchLastAttemptRaw = raw;
       std::string error;
-      reload("watch", error);
+      impl_->reloadLocked("watch", configSnapshot, impl_->configuredAsgs, error);
       impl_->watchCandidateRaw.clear();
     }
   } catch (const std::exception& ex) {
@@ -1447,7 +1670,7 @@ void AccessController::pump() {
                    "[redis-pvxs-ioc] access policy reload failed trigger=watch generation=%llu "
                    "fingerprint=%s clients=%llu error=%s\n",
                    static_cast<unsigned long long>(impl_->generation.load(std::memory_order_relaxed)),
-                   impl_->policyFingerprint.c_str(),
+                   impl_->active->source->fingerprint.c_str(),
                    static_cast<unsigned long long>(impl_->activeClients.load(std::memory_order_relaxed)),
                    ex.what());
     }
@@ -1483,6 +1706,7 @@ std::shared_ptr<AccessController::PreparedBindings> AccessController::prepareBin
       const auto owner = weak.lock();
       if (!owner) { channel->close(); return {}; }
       auto state = std::make_shared<ChannelState>(*owner, prepared, name, *channel->credentials());
+      if (state->users.empty()) { channel->close(); return {}; }
       state->initialize();
       return std::make_unique<AuthorizedChannelControl>(std::move(channel), std::move(state));
     });
@@ -1552,7 +1776,8 @@ std::shared_ptr<pvxs::server::Source> AccessController::source() const { return 
 AccessStatus AccessController::status() const {
   AccessStatus result;
   result.enabled = true;
-  result.generation = impl_->generation.load(std::memory_order_relaxed);
+  result.hagRefreshes = impl_->hagRefreshes.load();
+  result.hagChanges = impl_->hagChanges.load();
   result.activeClients = impl_->activeClients.load(std::memory_order_relaxed);
   result.deniedReads = impl_->deniedReads.load(std::memory_order_relaxed);
   result.deniedWrites = impl_->deniedWrites.load(std::memory_order_relaxed);
@@ -1566,17 +1791,17 @@ AccessStatus AccessController::status() const {
   std::lock_guard<std::mutex> guard(impl_->mutex);
   result.lastStatus = impl_->lastStatus;
   result.lastError = impl_->lastError;
-  result.policyFingerprint = impl_->policyFingerprint;
+  result.generation = impl_->generation.load();
+  if (impl_->active) result.policyFingerprint = impl_->active->source->fingerprint;
   result.watchStatus = impl_->watchStatus;
   return result;
 }
 
 void AccessController::validateActiveAsgs(const std::set<std::string>& requiredAsgs) const {
-  std::string policy;
-  { std::lock_guard<std::mutex> guard(impl_->mutex); policy = impl_->activePolicy; }
-  const auto groups = inspectAcf(policy);
+  std::lock_guard<std::mutex> guard(impl_->mutex);
   for (const auto& asg : requiredAsgs)
-    if (!groups.count(asg)) throw std::runtime_error("active ACF does not define required ASG '" + asg + "'");
+    if (!impl_->active || !impl_->active->source->groups.count(asg))
+      throw std::runtime_error("active ACF does not define required ASG '" + asg + "'");
 }
 
 bool validateAccessPolicy(const AccessConfig& config,
@@ -1589,7 +1814,6 @@ bool validateAccessPolicy(const AccessConfig& config,
     return true;
   }
   try {
-    asCheckClientIP = 1;
     const auto prepared = preparePolicy(config, requiredAsgs);
     resultFingerprint = prepared.fingerprint;
     error.clear();

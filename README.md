@@ -7,6 +7,11 @@
 `redis-pvxs-ioc` is a standalone PVAccess service for hot-reloadable,
 Redis-backed process variables and selected upstream PVA channels defined by YAML.
 
+This checkout targets 1.0 on Linux amd64. The Compose demo uses the published
+stable image. Features in development, including the native gateway, require
+a [source build](docs/building-from-source.md). See the
+[support matrix](docs/maintenance.md#support-matrix) before upgrading.
+
 ## Key features
 
 - **Automatic discovery:** PVA search stays native, and the service registers
@@ -16,9 +21,9 @@ Redis-backed process variables and selected upstream PVA channels defined by YAM
 - **Generation-based hot reload:** reload through `SIGHUP` or a PVA command;
   compatible Redis subscriptions stay live, changed PVs are staged, and invalid
   replacements are rejected while the active generation keeps serving.
-- **Optional native ACF security:** explicitly enabled EPICS access policy
-  protects Redis PVs, RPCs, and admin endpoints with dedicated, whole-config,
-  or settled file-watcher reload while leaving monitor fan-out untouched.
+- **EPICS access security** protects Redis PVs, gateway names, RPCs and
+  administration endpoints when enabled. Reload the ACF alone, with the
+  full configuration or through the optional file watcher.
 - **Collision-aware preflight:** `--check-config` resolves final PV names and
   routes without starting Redis or PVA, rejecting duplicate PV names, reserved
   version/revision aliases, unknown backends, and conflicting read/confirm
@@ -107,8 +112,11 @@ These PVs are always created from `server.instance`; they do not use
 | `SYS:<instance>:config:generation` | read | Active config generation |
 | `SYS:<instance>:config:lastStatus` | read | Last config/app status |
 | `SYS:<instance>:config:lastError` | read | Last config/app error |
-| `SYS:<instance>:stats:pvCount` | read | Configured runtime and RPC PV count |
+| `SYS:<instance>:stats:pvCount` | read | Canonical Redis PVs, gateway PVs and published RPCs |
 | `SYS:<instance>:backend:health` | read | Connected Redis backend summary |
+| `SYS:<instance>:ready` | read | Readiness of required Redis sources |
+| `SYS:<instance>:source:status` | read | Per-source freshness, validity and continuity |
+| `SYS:<instance>:gateway:status` | read | Gateway inventory, cache and upstream state |
 | `SYS:<instance>:access:*` | read/write | ACF reload, status, generation, fingerprint, and counters |
 
 See [Operations and diagnostics](docs/operations.md) for reload guarantees and
@@ -133,9 +141,16 @@ immutable digest. `:latest` is only a development convenience. See the
 [Redis-only adoption guide](docs/redis-only-quickstart.md) and complete
 [configuration reference](docs/configuration.md).
 
+Access control is off by default. For control applications, use a
+[restrictive policy](docs/access-control.md). Verify permissions on aliases,
+commands, RPCs and administration endpoints before use.
+
 ## Documentation
 
 - [Documentation index](docs/README.md)
+- [Support and maintenance](docs/maintenance.md)
+- [Schema compatibility and migration](docs/configuration.md#schema-compatibility)
+- [Upgrade and rollback](docs/operations.md#upgrade-and-rollback)
 - [Configuration reference](docs/configuration.md)
 - [Redis-backed NTNDArray](docs/ntndarray.md)
 - [Operations and diagnostics](docs/operations.md)

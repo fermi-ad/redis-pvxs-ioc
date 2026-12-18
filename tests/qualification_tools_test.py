@@ -21,6 +21,7 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
+sys.path.insert(0, str(ROOT / "tests"))
 import qualification_contract as contract
 
 
@@ -66,48 +67,72 @@ def progress(seconds, failed=0):
 
 
 class ProofFixture:
-    def __init__(self, directory):
+    def __init__(self, directory, version="0.9.0"):
         self.directory, self.remote = directory, {}
-        self.identity = dict(version="0.9.0", revision=SHA, image=IMAGE, platform="linux/amd64", run_id=100,
+        self.rc = version == contract.RC1
+        self.rollback_version = contract.rollback_version(version)
+        self.rollback_revision = contract.BASELINE_REVISION if self.rc else OLD_SHA
+        self.rollback_image = contract.IMAGE_REPOSITORY + "@" + contract.BASELINE_DIGEST if self.rc else OLD_IMAGE
+        self.identity = dict(version=version, revision=SHA, image=IMAGE, platform="linux/amd64", run_id=100,
                              run_attempt=2, scope="qualification-100-2-aaaaaaaaaaaa")
         write(directory / "runtime-ownership.json", dict(identity=self.identity, closed=True, containers={}, images=[], network=None, builder=None,
               planned=dict(containers={}, network=None, builder=None, images=[])))
         policy_bytes = (ROOT / "docs/qualification-policy.json").read_bytes()
+        if not self.rc:
+            policy = json.loads(policy_bytes)
+            for key in ("rollback_version", "rollback_revision", "rollback_digest", "timing"):
+                del policy[key]
+            policy.update(version=version, profile="scalar-array-imaging-fanout-v1")
+            policy_bytes = json.dumps(policy).encode()
         (directory / "policy.json").write_bytes(policy_bytes)
         instrument = "tooling/qualification-timings.patch"
         (directory / "tooling").mkdir()
         (directory / instrument).write_bytes((ROOT / "scripts/qualification-timings.patch").read_bytes())
-        self.remote[f"repos/{contract.REPOSITORY}/contents/VERSION?ref={SHA}"] = self.content(b"0.9.0\n")
+        self.remote[f"repos/{contract.REPOSITORY}/contents/VERSION?ref={SHA}"] = self.content((version + "\n").encode())
         self.remote[f"repos/{contract.REPOSITORY}/contents/docs/qualification-policy.json?ref={SHA}"] = self.content(policy_bytes)
         self.remote[f"repos/{contract.REPOSITORY}/contents/scripts/qualification-timings.patch?ref={SHA}"] = self.content((directory / instrument).read_bytes())
         native_contract = json.loads((ROOT / "tests/qualification-native-contract.json").read_text())
-        self.remote[f"repos/{contract.REPOSITORY}/contents/CMakeLists.txt?ref={SHA}"] = self.content(native_contract["cmake_excerpt"].encode())
+        cmake = (ROOT / "CMakeLists.txt").read_bytes() if self.rc else native_contract["cmake_excerpt"].encode()
+        self.remote[f"repos/{contract.REPOSITORY}/contents/CMakeLists.txt?ref={SHA}"] = self.content(cmake)
         self.remote[f"repos/{contract.REPOSITORY}/contents/.github/workflows/native.yml?ref={SHA}"] = self.content(
             (ROOT / ".github/workflows/native.yml").read_bytes())
         self.remote[f"repos/{contract.REPOSITORY}/compare/{SHA}...main"] = dict(status="identical", merge_base_commit=dict(sha=SHA))
         self.own_run = self.run(100, "qualify-image.yml", attempt=2)
         candidate_run = self.run(11, "candidate-image.yml")
-        self.candidate("candidate", candidate_run, "0.9.0", SHA, IMAGE)
+        self.candidate("candidate", candidate_run, version, SHA, IMAGE)
         write(directory / "ci/candidate-run.json", candidate_run)
         ci = self.ci()
-        old_run = self.run(14, "candidate-image.yml", revision=OLD_SHA)
-        old_run["head_branch"] = "dev/runtime-correctness-v0.8.2"
-        self.candidate("rollback", old_run, "0.8.2", OLD_SHA, OLD_IMAGE)
+        old_run = self.run(14, "candidate-image.yml", revision=self.rollback_revision)
+        if not self.rc:
+            old_run["head_branch"] = "dev/runtime-correctness-v0.8.2"
+        self.candidate("rollback", old_run, self.rollback_version, self.rollback_revision, self.rollback_image)
         write(directory / "rollback/run.json", old_run)
-        released = dict(id=5, tag_name="v0.8.2", draft=False, prerelease=False, published_at=utc(-3600),
-                        assets=[dict(id=41, name="candidate.json", size=1024, digest="sha256:" + "1" * 64),
+        released = dict(id=5, tag_name="v" + self.rollback_version, draft=False, prerelease=False, published_at=utc(-3600),
+                        assets=[dict(id=41, name="candidate.json", size=1024, digest="sha256:" + contract.digest(directory / "rollback/candidate.json")),
                                 dict(id=42, name="release-evidence.tar.gz", size=4096, digest="sha256:" + "2" * 64)])
+        if self.rc:
+            previous = dict(version=self.rollback_version, revision=self.rollback_revision, image=self.rollback_image,
+                platform="linux/amd64", candidate_run=14, candidate_attempt=1,
+                checks=sorted(contract.required_checks(self.rollback_version, self.rollback_revision)),
+                evidence={"ci/candidate-run.json": contract.digest(directory / "rollback/run.json")})
+            write(directory / "rollback/qualification.json", previous)
+            released["assets"].append(dict(id=43, name="qualification.json", size=1024,
+                digest="sha256:" + contract.digest(directory / "rollback/qualification.json")))
+            del self.remote[f"repos/{contract.REPOSITORY}/actions/runs/14"]
         write(directory / "rollback/release.json", released)
-        self.remote[f"repos/{contract.REPOSITORY}/releases/tags/v0.8.2"] = released
-        tag = dict(type="commit", sha=OLD_SHA)
+        self.remote[f"repos/{contract.REPOSITORY}/releases/tags/v{self.rollback_version}"] = released
+        tag = dict(type="commit", sha=self.rollback_revision)
         write(directory / "rollback/tag.json", tag)
-        self.remote[f"repos/{contract.REPOSITORY}/git/ref/tags/v0.8.2"] = dict(object=tag)
+        self.remote[f"repos/{contract.REPOSITORY}/git/ref/tags/v{self.rollback_version}"] = dict(object=tag)
         config = collector.fixture_config()
         write(directory / "rollback/saved-config.json", config)
         write(directory / "rollback/restored-config.json", config)
         for filename in ("saved.acf", "restored.acf"):
-            (directory / "rollback" / filename).write_text("ASG(QREAD) { RULE(0, READ) }\n")
+            (directory / "rollback" / filename).write_text("ASG(QREAD) { RULE(0, READ) }\nASG(QADMIN) { RULE(0, READ) }\n")
         config["redis_backends"]["soak"]["reader_probe_ms"] = 1000
+        if self.rc:
+            for pv in config["pvs"]:
+                pv["source_health"] = dict(required=True, stale_after_ms=2000)
         write(directory / "soak/config.json", config)
         self.proof = dict(identity=self.identity, policy="policy.json", instrumentation=instrument,
             candidate=dict(record="candidate/candidate.json", run="ci/candidate-run.json"), ci=ci, capacity=[],
@@ -117,6 +142,8 @@ class ProofFixture:
                 release="rollback/release.json", tag="rollback/tag.json", saved_config="rollback/saved-config.json",
                 restored_config="rollback/restored-config.json", saved_acf="rollback/saved.acf", restored_acf="rollback/restored.acf"))
         events = [self.event("reload", 120), self.event("backend-delay", 240), self.event("outage", 360)]
+        if self.rc:
+            events.append(dict(self.event("outage", 83550), id="outage-late"))
         (directory / "runtime").mkdir()
         (directory / "runtime/producer-events.jsonl").write_text(json.dumps(dict(kind="start", schema=1,
             schedule_start_mono_ns=START_NS - 10 * 10**9, rate_hz=100, socket_timeout_ms=1000)) + "\n")
@@ -145,8 +172,16 @@ class ProofFixture:
                 sample = self.sample(index)
                 stream.write(json.dumps(sample) + "\n")
         manifest["observations_sha256"] = contract.digest(journal)
+        if self.rc:
+            manifest["image_id"] = "sha256:" + "f" * 64
         write(directory / "soak/collector.json", manifest)
         self.rollback()
+        if self.rc:
+            from rc_timing_tools_test import write_timing
+            from rc_gateway_rollback_tools_test import write_gateway_rollback
+            self.proof["timing"] = {phase: write_timing(directory, self.identity, phase, START_NS + seconds * 10**9)
+                                    for phase, seconds in (("startup", -500), ("early", 1000), ("late", 84000))}
+            write_gateway_rollback(directory, self.identity)
         self.seal_preflight()
         self.refresh()
 
@@ -157,7 +192,7 @@ class ProofFixture:
                 response.update(status="in_progress", conclusion=None, updated_at=utc(-1))
             return response
         with patch.object(collector.github, "api", side_effect=api), \
-                patch.object(collector.github, "utc", return_value=utc(-1)):
+                patch.object(collector.github, "utc", return_value=utc(-550 if self.rc else -1)):
             collector.github.seal_preflight(self.directory, self.proof)
 
     def content(self, data):
@@ -181,6 +216,10 @@ class ProofFixture:
             "provenance.json": dict(SLSA=dict(buildConfig=dict(test=True), materials=[dict(uri="fixture")],
                 invocation=dict(parameters=dict(args={"build-arg:REDIS_PVXS_IOC_REVISION": revision})))),
         }
+        if version == contract.RC1:
+            from release_provenance_fixture import source_fixture
+            values["source-inputs.json"], responses = source_fixture(revision)
+            self.remote.update(responses)
         for name, value in values.items():
             write(folder / name, value)
         record = dict(version=version, revision=revision, image=image, platform="linux/amd64",
@@ -202,13 +241,25 @@ class ProofFixture:
                                          "Test with real RecCeiver and its ChannelFinder processor",
                                          "Retain native qualification evidence"]
             for index, (name, labels) in enumerate(cases):
+                extra = []
+                if self.rc and kind == "native":
+                    extra = ["Build pinned EPICS dependencies"]
+                    if "address," not in name:
+                        extra.append("Build stock PVA qualification peer from pinned modules")
+                if self.rc and kind == "image":
+                    extra = ["Validate runtime identity and secret mounts", "Retain isolated image test evidence"]
                 job = dict(id=run_id * 10 + index, run_id=run_id, head_sha=SHA, name=name, labels=labels,
-                    status="completed", conclusion="success", steps=[dict(name=s, status="completed", conclusion="success") for s in steps])
+                    status="completed", conclusion="success", steps=[dict(name=s, status="completed", conclusion="success") for s in steps + extra])
                 jobs.append(job)
                 if kind == "native":
                     path = f"ci/job-{job['id']}.log"
                     flags = "INTEGRATIONS: ON\nSANITIZERS: address,undefined\n" if "address," in name else "INTEGRATIONS: OFF\n"
                     tests = ["config_tests", "access_runtime_tests", "source_health_e2e", "ndarray_transfer_e2e", "discovery_e2e"]
+                    if self.rc:
+                        tests += sorted(contract.RC_TESTS | contract.KEYSPACE_TESTS)
+                        if "address," not in name:
+                            tests.append("pva_native_reference_e2e")
+                            flags += "SANITIZERS: none\n"
                     if "address," in name:
                         tests += ["endpoint_rpc_e2e", "rpc_hardening_e2e", "rpc_recovery_e2e", "channelfinder_http_tests"]
                     (self.directory / path).write_text(flags + "\n".join(f"Test #{i}: {n} .... Passed" for i, n in enumerate(tests)) +
@@ -239,6 +290,11 @@ class ProofFixture:
             event.update(action="redis-client-pause", pause_ms=250, measured_redis_delay_ms=250.5)
         else:
             event["action"] = "docker-pause"
+            if self.rc:
+                event["unpause_start_mono_ns"] = event["start_mono_ns"] + 3900000000
+                event["restored_utc_ns"] = probe(seconds=seconds + 4)["scalar_time_ns"]
+                event["producer_restored"] = progress(seconds + 4.5)
+                event["after"]["pva_received_mono_ns"] = event["end_mono_ns"] - 1
         if kind != "reload":
             event.update(operation_start_mono_ns=event["start_mono_ns"],
                 operation_end_mono_ns=event["start_mono_ns"] + (250000000 if kind == "backend-delay" else 4 * 10**9),
@@ -292,18 +348,23 @@ class ProofFixture:
         acf_hash = contract.digest(self.directory / "rollback/saved.acf")
         observations = []
         for index, phase in enumerate(("baseline-before", "candidate", "baseline-restored")):
-            image, version, revision = (IMAGE, "0.9.0", SHA) if index == 1 else (OLD_IMAGE, "0.8.2", OLD_SHA)
-            container = str(index + 4) * 64
+            image, version, revision = (IMAGE, self.identity["version"], SHA) if index == 1 else (
+                self.rollback_image, self.rollback_version, self.rollback_revision)
+            container = "1" * 64 if index == 1 else str(index + 4) * 64
             observations.append(dict(phase=phase, image=image, version=version, revision=revision, platform="linux/amd64",
                 container=container, binary_identity=f"redis-pvxs-ioc {version} ({revision})", utc=utc((-100, -50, 86410)[index]),
                 pva=probe(1000 + index * 1000), acf_sha256=acf_hash,
                 config_sha256=contract.digest(self.directory / "soak/config.json") if index == 1 else config_hash,
                 inspect=dict(Id=container, Config=dict(Image=image), State=dict(Running=True, OOMKilled=False))))
-        for version, image in (("0.8.2", OLD_IMAGE), ("0.9.0", IMAGE)):
+            if self.rc:
+                observations[-1]["pva"]["denied_put"] = "SYS:qualification:config:reload"
+                observations[-1]["inspect"]["Image"] = "sha256:" + ("f" if index == 1 else "e") * 64
+        for version, image in ((self.rollback_version, self.rollback_image), (self.identity["version"], IMAGE)):
             write(self.directory / ("rollback/check-" + version + ".json"), dict(Config=dict(Image=image),
+                Image="sha256:" + ("f" if image == IMAGE else "e") * 64,
                 Args=["--check-config", "/fixture/config.json"], State=dict(Status="exited", ExitCode=0)))
-        write(self.directory / "rollback/report.json", dict(self.identity, candidate_image=IMAGE, baseline_image=OLD_IMAGE,
-            baseline_version="0.8.2", saved_before_candidate=True, compatibility_checks=["0.8.2", "0.9.0"],
+        write(self.directory / "rollback/report.json", dict(self.identity, candidate_image=IMAGE, baseline_image=self.rollback_image,
+            baseline_version=self.rollback_version, saved_before_candidate=True, compatibility_checks=[self.rollback_version, self.identity["version"]],
             baseline_candidate_sha256=contract.digest(self.directory / "rollback/candidate.json"), config_sha256=config_hash,
             acf_sha256=acf_hash, observations=observations))
 
@@ -316,8 +377,9 @@ class ProofFixture:
             executed = contract.read(self.directory, entry["execution"])
             executed["report_sha256"] = contract.digest(self.directory / entry["report"])
             write(self.directory / entry["execution"], executed)
-        self.record = dict(self.identity, schema=1, candidate_run=11, candidate_attempt=1, checks=sorted(contract.CHECKS),
-                           soak_seconds=86400.0, rollback_version="0.8.2", evidence=contract.inventory(self.directory))
+        self.record = dict(self.identity, schema=1, candidate_run=11, candidate_attempt=1,
+            checks=sorted(contract.required_checks(self.identity["version"], self.identity["revision"])),
+            soak_seconds=86400.0, rollback_version=self.rollback_version, evidence=contract.inventory(self.directory))
 
     def mutate(self, name, function):
         value = contract.read(self.directory, name)
@@ -513,7 +575,7 @@ class QualificationContractTests(unittest.TestCase):
             with patch.object(collector.github, "api",
                               side_effect=lambda endpoint: copy.deepcopy(endpoints[endpoint])), \
                     patch.object(collector.github, "download", side_effect=download):
-                candidate = collector.baseline_evidence(destination)
+                candidate = collector.baseline_evidence(destination, "0.8.2")
             self.assertEqual(candidate["revision"], OLD_SHA)
             self.assertEqual(contract.read(destination, "rollback/run.json")["head_branch"],
                              "dev/runtime-correctness-v0.8.2")
@@ -920,7 +982,188 @@ class ArtifactSafetyTests(unittest.TestCase):
             contract.integer(True, "counter")
 
 
+class RcQualificationTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix="rc-qualification-unit-")
+        self.addCleanup(temporary.cleanup)
+        self.folder = Path(temporary.name)
+        self.fixture = ProofFixture(self.folder, version=contract.RC1)
+
+    def reject_change(self, name, change, message):
+        original = (self.folder / name).read_bytes()
+        try:
+            self.fixture.mutate(name, change)
+            self.fixture.refresh()
+            with self.assertRaisesRegex(ValueError, message):
+                self.fixture.verify()
+        finally:
+            (self.folder / name).write_bytes(original)
+
+    def test_complete_rc_proof_and_sealed_verification(self):
+        record = self.fixture.verify()
+        self.assertEqual(record["rollback_version"], "0.9.0")
+        self.assertEqual(record["version"], "1.0.0-rc.1")
+        self.assertNotIn("native-macos", record["checks"])
+        self.assertIn("native-macos", contract.required_checks("0.9.0", contract.BASELINE_REVISION))
+        self.assertEqual(contract.verify_collected_bundle(self.folder, record), record)
+
+    def test_rc_finalization_requires_gateway_rollback_before_cleanup(self):
+        from types import SimpleNamespace
+        import rc_gateway_rollback
+        baseline = contract.read(self.folder, "rollback/candidate.json")
+        ready = (self.fixture.identity, baseline, contract.read(self.folder, "policy.json"), self.fixture.proof)
+        actions = []
+        with patch.object(collector, "prepare", return_value=ready), \
+                patch.object(collector, "Scope") as scope, patch.object(collector, "Collector") as runtime, \
+                patch.object(collector, "command", return_value=json.dumps([dict(Os="linux", Architecture="amd64")])), \
+                patch.object(collector.github, "api", side_effect=AssertionError("post-soak API call")), \
+                patch.object(rc_gateway_rollback, "preflight", side_effect=lambda: actions.append("preflight")), \
+                patch.object(rc_gateway_rollback, "collect", side_effect=lambda _: actions.append("gateway")), \
+                patch("builtins.print"):
+            runtime.return_value.collect.side_effect = lambda: actions.append("soak") or 86400.0
+            scope.return_value.remove.side_effect = lambda name: actions.append("remove " + name)
+            scope.return_value.close.side_effect = lambda: actions.append("cleanup")
+            collector.run(SimpleNamespace(output=self.folder))
+        self.assertEqual(actions, ["preflight", "soak", "remove ioc", "gateway", "cleanup"])
+        record = contract.read(self.folder, "qualification.json")
+        self.assertEqual(record["checks"], sorted(contract.required_checks(contract.RC1)))
+
+    def test_no_unqualified_or_alternate_version(self):
+        for version in ("1.0.0", "1.0.0-rc.2", "1.0.0-rc.01", "1.0.0-rc.1+local", "0.8.2"):
+            with self.subTest(version=version), self.assertRaisesRegex(ValueError, "only exact versions"):
+                contract.rollback_version(version)
+        for key, value in (("rollback_version", "0.8.2"), ("checks", sorted(contract.CHECKS)),
+                           ("image", OLD_IMAGE), ("candidate_attempt", 2), ("revision", OLD_SHA)):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                contract.verify_bundle(self.folder, dict(self.fixture.record, **{key: value}),
+                                       self.fixture.own_run, self.fixture.api)
+
+    def test_cannot_relax_policy(self):
+        current = contract.read(self.folder, "policy.json")
+        for key, value in (("soak_seconds", 86399), ("soak_max_rss_growth_bytes", 67108865),
+                           ("rollback_digest", "sha256:" + "e" * 64), ("rollback_revision", OLD_SHA),
+                           ("rollback_version", "0.8.2"), ("timing", {})):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                contract.validate_policy(dict(current, **{key: value}))
+        for key in current["timing"]:
+            value = [16, 32] if key == "startup_clients" else current["timing"][key] + 1
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                contract.validate_policy(dict(current, timing=dict(current["timing"], **{key: value})))
+
+    def test_native_logs_require_integrated_paths(self):
+        logs = self.fixture.proof["ci"]["native"]["logs"]
+        for job, log in logs.items():
+            path = self.folder / log
+            content = path.read_text()
+            tests = ["base_access_link", "keyspace_notification_recovery", "runtime_tests_keyspace",
+                     "model_tests", "rc_consumers_tests", "rc_scale_profiles", "rc_scale_e2e",
+                     "xrm_capture_integration", "gateway_pva_tests", "rc_xrm_recovery_e2e"]
+            if "none" in job:
+                tests += ["pva_native_reference_e2e"]
+            for name in tests:
+                with self.subTest(job=job, test=name):
+                    path.write_text(content.replace(name, "unrelated"))
+                    with self.assertRaisesRegex(ValueError, "test evidence"):
+                        contract.validate_ci(self.folder, self.fixture.proof["ci"], SHA, self.fixture.api, contract.RC1)
+            path.write_text(content)
+
+    def test_stock_rollback_requires_published_assets_and_permission_denial(self):
+        self.reject_change("rollback/qualification.json", lambda previous: previous.update(image=IMAGE), "published asset")
+        self.reject_change("rollback/run.json", lambda run: run.update(updated_at=utc(1)), "archived rollback run")
+        for index in range(3):
+            self.reject_change("rollback/report.json", lambda report:
+                report["observations"][index]["pva"].pop("denied_put"), "administrative write denial")
+            self.reject_change("rollback/report.json", lambda report:
+                report["observations"][index]["inspect"].update(Image="sha256:" + "0"*64), "local image ID changed")
+        self.reject_change("rollback/report.json", lambda report:
+            report["observations"][2].update(utc=utc(80000)), "same candidate soak")
+
+    def test_different_digest_or_container_invalidates_soak(self):
+        self.reject_change("soak/collector.json", lambda data: data.update(image_id="sha256:" + "d"*64), "image ID")
+        self.reject_change("workloads/hour-0-fan-out-execution.json", lambda data:
+            data.update(ioc_container="a" * 64), "outside candidate runtime")
+        self.reject_change("timing/late.json", lambda data:
+            data["records"][0].update(image=OLD_IMAGE), "image|candidate|identity")
+
+    def test_rc_uses_monitored_sources_on_the_original_backend(self):
+        config = contract.read(self.folder, "soak/config.json")
+        config["redis_backends"]["soak"]["reader_probe_ms"] = 5000
+        write(self.folder / "soak/config.json", config)
+        self.reject_change("soak/collector.json", lambda data:
+            data.update(config_sha256=contract.digest(self.folder / "soak/config.json")), "monitored sources")
+
+    def test_missing_timing_evidence(self):
+        for phase in ("startup", "early", "late"):
+            with self.subTest(phase=phase):
+                entry = self.fixture.proof["timing"].pop(phase)
+                self.fixture.refresh()
+                with self.assertRaisesRegex(ValueError, "timing phases"):
+                    self.fixture.verify()
+                self.fixture.proof["timing"][phase] = entry
+        self.reject_change("timing/startup.json", lambda data: data["records"].pop(), "incomplete startup timing")
+        self.reject_change("timing/early.json", lambda data: data["records"].pop(), "incomplete early timing")
+
+    def test_each_timing_limit_blocks_a_complete_bundle(self):
+        def slow_redis(manifest):
+            outage = manifest["events"][-1]
+            received = outage["unpause_start_mono_ns"] + 20 * 10**9 + 1
+            outage["after"]["pva_received_mono_ns"] = received
+            outage["end_mono_ns"] = received + 1
+        self.reject_change("soak/collector.json", slow_redis, "Redis recovery exceeded")
+        def slow_startup(data):
+            record = data["records"][-1]
+            record["first_received_ns"][-1] = record["first_publish_ns"] + 5 * 10**9 + 1
+        self.reject_change("timing/startup.json", slow_startup, "startup reception time")
+        for index, seconds in ((0, 20), (1, 45)):
+            def slow_xrm(data):
+                record = data["records"][index]
+                received = record["restored_mono_ns"] + seconds * 10**9 + 1
+                record["received_mono_ns"] = record["pulses"][2]["received_mono_ns"] = received
+                record["pulses"][3].update(generated_mono_ns=received + 1, received_mono_ns=received + 2)
+                record["end_mono_ns"] = received + 3
+            self.reject_change("timing/late.json", slow_xrm, "deadline missed")
+
+    def test_redis_boundary_and_post_restore_sequence(self):
+        policy = contract.read(self.folder, "policy.json")
+        outage = self.fixture.event("outage", 360)
+        deadline = outage["unpause_start_mono_ns"] + 20 * 10**9
+        outage["end_mono_ns"] = deadline + 100
+        outage["after"]["pva_received_mono_ns"] = deadline
+        contract.validate_redis_recovery(outage, policy)
+        for name in ("scalar", "alias", "array"):
+            for field, value in ((name, outage["producer_restored"]["value"]),
+                                 (name + "_time_ns", outage["restored_utc_ns"])):
+                invalid = copy.deepcopy(outage)
+                invalid["after"][field] = value
+                with self.subTest(field=field), self.assertRaisesRegex(ValueError, "post-restore data"):
+                    contract.validate_redis_recovery(invalid, policy)
+        outage["producer_restored"]["last_attempt_mono_ns"] = outage["operation_end_mono_ns"]
+        with self.assertRaisesRegex(ValueError, "post-restore Redis production"):
+            contract.validate_redis_recovery(outage, policy)
+
+    def test_redis_outages_required_in_first_and_last_hour(self):
+        for index in (2, 3):
+            self.reject_change("soak/collector.json", lambda data: data["events"].pop(index), "early or late Redis outage")
+
+
 class CollectorBoundaryTests(unittest.TestCase):
+    def test_failed_redis_recovery_unpauses_and_keeps_partial_timing(self):
+        from unittest.mock import Mock, call
+        with tempfile.TemporaryDirectory() as temporary:
+            scope = Mock(folder=Path(temporary), containers={"redis": "2" * 64})
+            runtime = collector.Collector(scope, {}, {}, {}, {})
+            runtime.probe = Mock(return_value=probe())
+            runtime.producer_progress = Mock(return_value=progress(1))
+            runtime.eventually = Mock(side_effect=[probe(ready=False), ValueError("recovery timed out")])
+            with patch.object(collector.time, "sleep"), self.assertRaisesRegex(ValueError, "recovery timed out"):
+                runtime.action("outage")
+            self.assertEqual(scope.pause.call_args_list, [call(True), call(False)])
+            self.assertIsNone(runtime.current_event)
+            partial = contract.read(scope.folder, "soak/outage-0.json")
+            self.assertLessEqual(partial["unpause_start_mono_ns"], partial["operation_end_mono_ns"])
+            self.assertNotIn("after", partial)
+            self.assertFalse((scope.folder / "qualification.json").exists())
+
     def test_preflight_rejects_untrusted_ref_before_network_or_docker(self):
         with patch.dict("os.environ", {"GITHUB_REF": "refs/heads/dev/x"}), patch.object(collector, "command") as command:
             with self.assertRaisesRegex(ValueError, "trusted-main"):
@@ -933,7 +1176,7 @@ class CollectorBoundaryTests(unittest.TestCase):
             (root / "VERSION").write_text("0.8.2\n")
             env = dict(GITHUB_REF="refs/heads/main", GITHUB_EVENT_NAME="workflow_dispatch", GITHUB_REPOSITORY=contract.REPOSITORY, GITHUB_SHA=SHA)
             with patch.dict("os.environ", env), patch.object(collector, "ROOT", root), patch.object(collector, "command", return_value=SHA):
-                with self.assertRaisesRegex(ValueError, "final VERSION"):
+                with self.assertRaisesRegex(ValueError, "requires VERSION"):
                     collector.prepare(None)
 
     def test_scope_refuses_existing_production_ids_and_changed_owner(self):
@@ -972,6 +1215,7 @@ class CollectorBoundaryTests(unittest.TestCase):
         self.assertIn("github.ref == 'refs/heads/main'", text)
         self.assertIn("contents: read", text)
         self.assertIn("actions: read", text)
+        self.assertIn("timeout-minutes: 1680", text)
         self.assertIn("release-qualification-${{ github.run_id }}-${{ github.run_attempt }}", text)
         import re
         self.assertTrue(all(re.fullmatch(r"[a-zA-Z0-9_./-]+@[0-9a-f]{40}", action) for action in re.findall(r"uses:\s+(\S+)", text)))

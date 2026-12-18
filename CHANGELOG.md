@@ -1,5 +1,32 @@
 # Changelog
 
+## v1.0.0-rc.1 - Unreleased
+
+This candidate targets the standalone Linux amd64 IOC. Qualification and
+independent review are required before tagging.
+
+### Runtime
+
+- Use official EPICS Base R7.0.10 and PVXS 1.5.4 sources. Keep the XRM
+  extension as a reviewed patch with checksums for each file and the patch.
+- Serve a configured native PVA gateway. The optional XRM sidecar discovers
+  the channel map and supports capture and Redis processing for the
+  sixteen-channel ES profile. Keep native gateway traffic separate from
+  the Redis waveform path.
+- Add explicit source time modes for read-only numeric arrays. Retain the
+  existing Redis stream cursor for ordering.
+- Allow per-backend keyspace readers. Blocking reads remain the default.
+- Reject false command confirmations from nonfinite readbacks. Test shared
+  and separate readback routes and numeric conversion boundaries.
+
+### Upgrade and recovery
+
+Use the [configuration guide](docs/configuration.md) to check schema version 1
+and compatible legacy files. Verify access rights and the meaning of each
+timestamp before cutover. Restore the previous image with its matching YAML
+and access policy on rollback. The native gateway needs its own compatible
+rollback image. See the [qualification procedure](docs/qualification.md).
+
 ## v0.9.0 - 2026-10-15
 
 v0.9.0 makes the standalone Redis/PVXS service the supported runtime. The

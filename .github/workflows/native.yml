@@ -27,7 +27,7 @@ jobs:
             sanitizer: address,undefined
             evidence: linux-sanitizer
     runs-on: ${{ matrix.runner }}
-    # Linux ARM is a portability signal, not a 0.9.0 release platform.
+    # Linux ARM checks remain informational for RC1.
     continue-on-error: ${{ matrix.runner == 'ubuntu-24.04-arm' }}
     timeout-minutes: 35
     steps:
@@ -46,13 +46,14 @@ jobs:
       - name: Build pinned EPICS dependencies
         run: |
           python3 scripts/apply-pvxs-patches.py third_party/pvxs
+          python3 scripts/apply-pvxs-patches.py --check third_party/pvxs
           make -C third_party/epics-base configure.install src.install -j4
           make -C third_party/epics-base/modules libcom.install -j4
           printf 'EPICS_BASE=%s/third_party/epics-base\n' "$PWD" > third_party/pvxs/configure/RELEASE.local
           make -C third_party/pvxs/bundle libevent
           make -C third_party/pvxs configure.install setup.install src.install tools.install -j4
           make -C third_party/pvxs/test/proxy -j4
-          make -C third_party/pvxs/test/proxy runtests
+          make -C third_party/pvxs/test/proxy PROVE_FAILURE=false runtests
       - name: Build stock PVA qualification peer from pinned modules
         if: matrix.evidence == 'linux-minimal'
         run: |

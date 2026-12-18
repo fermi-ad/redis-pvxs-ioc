@@ -28,6 +28,8 @@ REDIS_IMAGE = "redis:7.4.2@sha256:fbdbaea47b9ae4ecc2082ecdb4e1cea81e32176ffb1dcf
 BUILDKIT_IMAGE = "moby/buildkit@sha256:28a898719c18a33f4e8000685287fa36fd0dd9560c6440227d3a732d79bb41d8"
 WORK = "/opt/redis-pvxs-ioc"
 PRODUCER_DIRECTORY = "/tmp/qualification-producer"
+HELPER_SECONDS = 28 * 3600
+CONTAINER_ROLES = {"ioc", "redis", "tools", "check", "xrm", "capture"}
 
 
 def utc():
@@ -39,7 +41,33 @@ def write(path, value):
     path.write_text(json.dumps(value, indent=2, allow_nan=False) + "\n")
 
 
-def command(*argv, timeout=30, log=None):
+def worker_exec(argv, timeout, cancelled):
+    """Bound the Docker CLI wait even during a long XRM recovery trial."""
+    contract.require(not cancelled.is_set(), "qualification worker cancelled")
+    process = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    deadline = time.monotonic() + timeout
+    try:
+        while True:
+            contract.require(not cancelled.is_set(), "qualification worker cancelled")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise subprocess.TimeoutExpired(argv, timeout)
+            try:
+                stdout, stderr = process.communicate(timeout=min(0.25, remaining))
+                return subprocess.CompletedProcess(argv, process.returncode, stdout, stderr)
+            except subprocess.TimeoutExpired:
+                continue
+    finally:
+        # The container-side helper can outlive docker exec. Cancellation
+        # fails the run and the owner removes the entire private runtime.
+        if process.poll() is None:
+            process.kill()
+            process.wait(timeout=5)
+        process.stdout.close()
+        process.stderr.close()
+
+
+def command(*argv, timeout=30, log=None, cancelled=None):
     if log:
         # Docker build output is bounded too; losing a log invalidates the run.
         with log.open("xb") as stream:
@@ -66,18 +94,20 @@ def command(*argv, timeout=30, log=None):
                     process.wait(timeout=5)
                 process.stdout.close()
         return ""
-    result = subprocess.run(argv, text=True, capture_output=True, timeout=timeout)
+    result = (worker_exec(argv, timeout, cancelled) if cancelled is not None
+              else subprocess.run(argv, text=True, capture_output=True, timeout=timeout))
     contract.require(len(result.stdout) + len(result.stderr) <= 8 * 1024**2, "command output exceeds bound")
     contract.require(result.returncode == 0, "command failed: " + " ".join(argv[:3]) + ": " + result.stderr[-2000:])
     return result.stdout.strip()
 
 
-def baseline_evidence(directory):
-    info = github.api(f"repos/{contract.REPOSITORY}/releases/tags/v0.8.2")
+def baseline_evidence(directory, version):
+    info = github.api(f"repos/{contract.REPOSITORY}/releases/tags/v{version}")
     contract.require(info.get("draft") is False and info.get("prerelease") is False
-                     and info.get("published_at"), "published qualified v0.8.2 must exist first")
+                     and info.get("tag_name") == "v" + version and info.get("published_at"),
+                     "published qualified v" + version + " must exist first")
     assets = {a["name"]: a for a in info.get("assets", [])}
-    contract.require({"candidate.json", "release-evidence.tar.gz"}.issubset(assets), "v0.8.2 qualification assets missing")
+    contract.require({"candidate.json", "release-evidence.tar.gz"}.issubset(assets), "rollback qualification assets missing")
     folder = directory / "rollback"
     folder.mkdir()
     write(folder / "release.json", info)
@@ -86,9 +116,9 @@ def baseline_evidence(directory):
         contract.integer(asset.get("size"), "release asset size", 1, contract.MAX_BUNDLE_BYTES)
         github.download(f"repos/{contract.REPOSITORY}/releases/assets/{contract.integer(asset.get('id'), 'release asset ID', 1)}",
                         folder / name, limit=contract.MAX_BUNDLE_BYTES, binary=True)
-        if asset.get("digest"):
+        if version == "0.9.0" or asset.get("digest"):
             import hashlib
-            contract.require(asset["digest"] == "sha256:" + hashlib.sha256((folder / name).read_bytes()).hexdigest(),
+            contract.require(asset.get("digest") == "sha256:" + hashlib.sha256((folder / name).read_bytes()).hexdigest(),
                              "published rollback asset checksum mismatch")
     archive = folder / "release-evidence.tar.gz"
     extracted = folder / "published-evidence"
@@ -101,17 +131,21 @@ def baseline_evidence(directory):
     candidate = contract.read(folder, "candidate.json")
     for name in contract.ATTESTATIONS:
         shutil.copyfile(extracted / "candidate" / name, folder / name)
+    if version == "0.9.0":
+        shutil.copyfile(extracted / "qualification/qualification.json", folder / "qualification.json")
+        shutil.copyfile(extracted / "qualification/ci/candidate-run.json", folder / "run.json")
+    else:
+        github.retained_run(candidate["run_id"], candidate["revision"], "candidate-image.yml",
+                            folder / "run.json", dispatch_only=True, published_baseline=True)
     shutil.rmtree(extracted)
-    run_info = github.retained_run(candidate["run_id"], candidate["revision"], "candidate-image.yml",
-                                  folder / "run.json", dispatch_only=True, published_baseline=True)
-    contract.validate_candidate(candidate, directory, "rollback/", run_info, "0.8.2", candidate["revision"])
     # Verify the published tag resolves to the actual qualified baseline source.
-    ref = github.api(f"repos/{contract.REPOSITORY}/git/ref/tags/v0.8.2")["object"]
+    ref = github.api(f"repos/{contract.REPOSITORY}/git/ref/tags/v{version}")["object"]
     if ref["type"] == "tag":
         ref = github.api(f"repos/{contract.REPOSITORY}/git/tags/{ref['sha']}")["object"]
     contract.require(ref.get("type") == "commit" and ref.get("sha") == candidate["revision"], "rollback tag/source mismatch")
     write(folder / "tag.json", ref)
-    return candidate
+    return contract.validate_baseline_evidence(directory, dict(candidate="rollback/candidate.json", run="rollback/run.json",
+        release="rollback/release.json", tag="rollback/tag.json"), github.api, version)
 
 
 def prepare(args):
@@ -121,18 +155,19 @@ def prepare(args):
                      "qualification executes only in the trusted-main workflow")
     revision = command("git", "rev-parse", "HEAD")
     contract.require(revision == os.environ.get("GITHUB_SHA") and contract.SHA.fullmatch(revision), "workflow checkout identity mismatch")
-    contract.require((ROOT / "VERSION").read_text().strip() == "0.9.0", "only exact final VERSION=0.9.0 is supported")
+    version = (ROOT / "VERSION").read_text().strip()
+    contract.require(version == contract.RC1, "qualification requires VERSION=" + contract.RC1)
     command("git", "merge-base", "--is-ancestor", revision, "origin/main")
     contract.require(not command("git", "status", "--porcelain", "--untracked-files=all"), "qualification source checkout must be clean")
-    # These features are deliberately absent on the 0.8.x preparation base.
-    # Refuse missing tools/integration coverage instead of writing weaker proof.
     for name in ("tests/ndarray_transfer.cpp", "tools/stream_capacity.cpp", "tests/source_health_pva_tests.cpp",
+                 "scripts/rc_timing.py", "scripts/rc_burst.py", "scripts/rc_xrm_recovery.py", "scripts/rc_gateway_rollback.py",
                  "tests/endpoint_rpc_e2e.py", "tests/discovery_e2e.py", ".github/workflows/native.yml"):
         contract.require((ROOT / name).is_file(), "merged qualification capability missing: " + name)
     contract.require(not args.output.exists() and args.output.is_absolute(), "choose a new absolute private evidence directory")
     args.output.mkdir(mode=0o700, parents=True)
     policy = contract.parse_json((ROOT / "docs/qualification-policy.json").read_bytes())
     contract.validate_policy(policy)
+    contract.require(policy["version"] == version, "wrong reviewed qualification policy")
     shutil.copyfile(ROOT / "docs/qualification-policy.json", args.output / "policy.json")
     (args.output / "tooling").mkdir()
     shutil.copyfile(ROOT / "scripts/qualification-timings.patch", args.output / "tooling/qualification-timings.patch")
@@ -144,20 +179,20 @@ def prepare(args):
                                         args.output / "ci/candidate-run.json", dispatch_only=True)
     github.artifact(candidate_run, "candidate", args.output / "candidate")
     candidate = contract.read(args.output, "candidate/candidate.json")
-    contract.validate_candidate(candidate, args.output, "candidate/", candidate_run, "0.9.0", revision)
+    contract.validate_candidate(candidate, args.output, "candidate/", candidate_run, version, revision)
     ci = {kind: github.retained_ci(kind, getattr(args, kind + "_run"), revision, args.output / "ci")
           for kind in ("native", "image")}
-    contract.validate_ci(args.output, ci, revision, github.api)
-    baseline = baseline_evidence(args.output)
+    contract.validate_ci(args.output, ci, revision, github.api, version)
+    baseline = baseline_evidence(args.output, contract.rollback_version(version))
     scope = f"qualification-{run_id}-{attempt}-{secrets.token_hex(6)}"
-    identity = dict(version="0.9.0", revision=revision, image=candidate["image"], platform="linux/amd64",
+    identity = dict(version=version, revision=revision, image=candidate["image"], platform="linux/amd64",
                     run_id=run_id, run_attempt=attempt, scope=scope)
     rollback = dict(report="rollback/report.json", candidate="rollback/candidate.json", run="rollback/run.json",
         release="rollback/release.json", tag="rollback/tag.json", saved_config="rollback/saved-config.json",
         restored_config="rollback/restored-config.json", saved_acf="rollback/saved.acf", restored_acf="rollback/restored.acf")
     proof = dict(identity=identity, instrumentation="tooling/qualification-timings.patch",
         candidate=dict(record="candidate/candidate.json", run="ci/candidate-run.json"),
-        ci=ci, policy="policy.json", capacity=[], rollback=rollback,
+        ci=ci, policy="policy.json", capacity=[], rollback=rollback, timing={},
         soak=dict(manifest="soak/collector.json", observations="soak/observations.jsonl", config="soak/config.json",
                   producer_events="runtime/producer-events.jsonl"))
     github.seal_preflight(args.output, proof)
@@ -172,6 +207,9 @@ class Scope:
     def __init__(self, identity, folder, persist=True):
         self.identity, self.folder = identity, folder
         self.name, self.network, self.containers, self.images = identity["scope"], None, {}, []
+        self.image_ids = {}
+        self.worker = None
+        self.worker_cancelled = None
         self.builder = None
         self.planned = dict(containers={}, network=None, builder=None, images=[])
         if persist:
@@ -249,7 +287,7 @@ class Scope:
 
     def recover(self):
         for role, name in self.planned["containers"].items():
-            contract.require(name == self.name + "-" + role and role in {"ioc", "redis", "tools", "check"}, "unowned planned container")
+            contract.require(name == self.name + "-" + role and role in CONTAINER_ROLES, "unowned planned container")
             info = self.lookup("container", name)
             if info:
                 contract.require(info.get("Config", {}).get("Labels", {}).get(OWNER) == self.name, "planned container owner collision")
@@ -305,6 +343,33 @@ class Scope:
         self.persist()
         self.network = command("docker", "network", "create", "--internal", "--label", OWNER + "=" + self.name, self.name)
         self.persist()
+        info = contract.parse_json(command("docker", "network", "inspect", self.network))[0]
+        contract.require(info.get("Internal") is True and info.get("Labels", {}).get(OWNER) == self.name,
+                         "qualification network is not private")
+
+    def start_fixture_services(self):
+        tools = "redis-pvxs-qualification-tools:" + self.name
+        contract.require(tools in self.images, "private tools image not built")
+        redis = self.create("redis", REDIS_IMAGE, ["redis-server", "--save", "", "--appendonly", "no", "--maxmemory", "64mb",
+            "--maxmemory-policy", "noeviction", "--protected-mode", "no"], memory="128m", cpus="0.5")
+        info = self.own(redis)
+        contract.require("/data" in info["HostConfig"]["Tmpfs"] and not any(
+            mount["Type"] == "volume" for mount in (info["Mounts"] or [])), "unexpected persistent Redis volume")
+        self.exec("redis", "/bin/sh", "-ec", 'test "$(id -u)" -ne 0 && test "$PWD" = /data && test -w /data')
+        self.create("tools", tools, [str(HELPER_SECONDS)], mounts=[(self.folder, "/evidence", False)], memory="2g", cpus="2")
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            try:
+                if self.exec("redis", "redis-cli", "PING", timeout=3) == "PONG":
+                    return
+            except (ValueError, subprocess.TimeoutExpired):
+                pass
+            time.sleep(0.25)
+        raise ValueError("private Redis did not start")
+
+    def stop_fixture_services(self):
+        for role in ("tools", "redis"):
+            self.remove(role)
 
     def own(self, container):
         contract.require(container in self.containers.values() and contract.CONTAINER_ID.fullmatch(container), "unowned container action")
@@ -314,41 +379,65 @@ class Scope:
                          and info["Id"] == container and info.get("Name", "").lstrip("/") == self.name + "-" + role, "container ownership changed")
         return info
 
-    def create(self, role, image, arguments, mounts=(), memory="512m", cpus="1"):
+    def create(self, role, image, arguments, mounts=(), memory="512m", cpus="1", network_container=None):
+        contract.require(role in CONTAINER_ROLES, "unknown private role")
+        if self.worker is threading.current_thread():
+            contract.require(not self.worker_cancelled.is_set(), "qualification worker cancelled")
+        if image.startswith(contract.IMAGE_REPOSITORY + "@"):
+            contract.require(image in self.image_ids, "unverified private IOC image")
         contract.require(role not in self.containers and self.network is not None, "private role already exists")
         self.absent("container", self.name + "-" + role)
         uid, gid = os.getuid(), os.getgid()
         contract.require(uid != 0, "qualification runner must have a non-root UID")
-        argv = ["docker", "create", "--name", self.name + "-" + role, "--label", OWNER + "=" + self.name,
-                "--network", self.network, "--network-alias", role, "--read-only", "--cap-drop", "ALL",
+        network = ["--network", self.network, "--network-alias", role]
+        if network_container is not None:
+            contract.require(network_container == "tools" and role == "ioc", "unowned network namespace")
+            peer = self.own(self.containers["tools"])
+            network = ["--network", "container:" + peer["Id"]]
+        argv = ["docker", "create", "--pull=never", "--name", self.name + "-" + role, "--label", OWNER + "=" + self.name,
+                *network, "--read-only", "--cap-drop", "ALL",
                 "--security-opt", "no-new-privileges", "--user", f"{uid}:{gid}",
-                "--memory", memory, "--cpus", cpus, "--pids-limit", "128", "--tmpfs", "/tmp:rw,noexec,nosuid,size=16m"]
+                "--memory", memory, "--cpus", cpus, "--pids-limit", "512" if role == "tools" else "128",
+                "--tmpfs", "/tmp:rw,noexec,nosuid,size=16m"]
         for source, destination, readonly in mounts:
             contract.require(source.is_absolute() and source.exists() and "," not in str(source), "unsafe private bind mount")
             argv += ["--mount", f"type=bind,src={source},dst={destination}" + (",readonly" if readonly else "")]
-        if role == "tools":
+        if role == "redis":
+            # Override the image's VOLUME /data on every trial. The sticky
+            # directory is writable by the runner UID inside this container.
+            argv += ["--tmpfs", "/data:rw,noexec,nosuid,nodev,size=16m,mode=1777", "--workdir", "/data"]
+        elif role == "tools":
             argv += ["--env", "LD_LIBRARY_PATH=" + ":".join(WORK + p for p in (
                 "/third_party/epics-base/lib/linux-x86_64", "/third_party/pvxs/lib/linux-x86_64",
                 "/third_party/pvxs/bundle/usr/linux-x86_64/lib")), "--entrypoint", "/bin/sleep"]
+        elif role == "capture":
+            argv += ["--entrypoint", "/bin/sh"]
         self.planned["containers"][role] = self.name + "-" + role
         self.persist()
         container = command(*argv, image, *arguments)
         contract.require(contract.CONTAINER_ID.fullmatch(container), "Docker did not return complete created ID")
         self.containers[role] = container
         self.persist()
-        self.own(container)
+        info = self.own(container)
+        if image in self.image_ids:
+            contract.require(info.get("Image") == self.image_ids[image] and info["Config"].get("Image") == image,
+                             "created IOC image differs from the verified local image")
         command("docker", "start", container)
         return container
 
     def exec(self, role, *argv, timeout=15):
         container = self.containers[role]
         self.own(container)
-        return command("docker", "exec", container, *argv, timeout=timeout)
+        cancelled = self.worker_cancelled if self.worker is threading.current_thread() else None
+        return command("docker", "exec", container, *argv, timeout=timeout, cancelled=cancelled)
 
     def remove(self, role):
         container = self.containers[role]
         self.own(container)
-        command("docker", "rm", "--force", container)
+        # A failed Redis create can leave an anonymous volume before we
+        # inspect its tmpfs. Limit volume cleanup to our private Redis ID.
+        extra = ["--volumes"] if role == "redis" else []
+        command("docker", "rm", "--force", *extra, container)
         del self.containers[role]
         self.planned["containers"].pop(role, None)
         self.persist()
@@ -364,9 +453,11 @@ class Scope:
         command("docker", "pause" if paused else "unpause", container)
 
     def close(self):
+        contract.require(self.worker is None or not self.worker.is_alive(),
+                         "worker still owns the scope; defer cleanup to the separate workflow cleanup step")
         self.recover()
         failures = []
-        for role in list(self.containers):
+        for role in reversed(list(self.containers)):
             try:
                 info = self.own(self.containers[role])
                 if info["State"].get("Paused"):
@@ -459,8 +550,10 @@ class Collector:
     def traffic(self, *argv, timeout=15):
         return self.scope.exec("tools", "/usr/bin/python3", WORK + "/scripts/qualification-traffic.py", *argv, timeout=timeout)
 
-    def probe(self, legacy=False, source=True):
+    def probe(self, legacy=False, source=True, check_access=False):
         argv = [WORK + "/build/qualification_probe", "ioc:5075"] + (["--legacy"] if legacy else [])
+        if check_access:
+            argv.append("--check-access")
         result = contract.parse_json(self.scope.exec("tools", *argv, timeout=25))
         if source:
             result = contract.parse_json(self.traffic("content", "--host", "redis", "--base", "soak", "--observation", json.dumps(result)))
@@ -473,6 +566,8 @@ class Collector:
     def eventually(self, predicate, seconds=20):
         deadline, last = time.monotonic() + seconds, None
         while time.monotonic() < deadline:
+            if self.worker is threading.current_thread():
+                contract.require(not self.cancelled.is_set(), "qualification worker cancelled")
             try:
                 value = predicate()
                 if value:
@@ -483,12 +578,19 @@ class Collector:
         raise ValueError("private runtime recovery timed out: " + str(last))
 
     def image(self, record):
-        command("docker", "pull", record["image"], timeout=120)
-        info = contract.parse_json(command("docker", "image", "inspect", record["image"]))[0]
+        reference = contract.immutable_image(record["image"])
+        if reference not in self.scope.image_ids:
+            command("docker", "pull", reference, timeout=120)
+        info = contract.parse_json(command("docker", "image", "inspect", reference))[0]
         contract.require((info["Os"], info["Architecture"]) == ("linux", "amd64"), "runtime platform mismatch")
+        identifier = info.get("Id", "")
+        contract.require(identifier.startswith("sha256:") and contract.HASH.fullmatch(identifier[7:])
+                         and reference in (info.get("RepoDigests") or []), "runtime image lacks the expected digest")
         labels = info["Config"].get("Labels") or {}
         for key, value in dict(version=record["version"], revision=record["revision"], source=contract.SOURCE, licenses="BSD-3-Clause").items():
             contract.require(labels.get("org.opencontainers.image." + key) == value, "runtime OCI identity mismatch")
+        contract.require(self.scope.image_ids.setdefault(reference, identifier) == identifier,
+                         "verified local IOC image ID changed")
         return info
 
     def start_ioc(self, record):
@@ -497,7 +599,10 @@ class Collector:
                                  mounts=[(self.runtime, "/fixture", True)])
 
     def observation(self, record, phase, legacy=True):
-        probe = self.eventually(lambda: self.probe(legacy=legacy))
+        self.eventually(lambda: self.probe(legacy=legacy))
+        # Do not retry an authorization check. A single unexpected success
+        # or ambiguous PUT must abort the rollback test.
+        probe = self.probe(legacy=legacy, check_access=True)
         info = self.scope.own(self.scope.containers["ioc"])
         binary = self.scope.exec("ioc", WORK + "/bin/redis-pvxs-ioc", "--version")
         contract.require(binary == f"redis-pvxs-ioc {record['version']} ({record['revision']})", "running binary identity mismatch")
@@ -509,7 +614,7 @@ class Collector:
 
     def save_compatible(self):
         write(self.runtime / "config.json", self.config)
-        (self.runtime / "access.acf").write_text("ASG(QREAD) { RULE(0, READ) }\nASG(QADMIN) { RULE(0, WRITE) }\n")
+        (self.runtime / "access.acf").write_text("ASG(QREAD) { RULE(0, READ) }\nASG(QADMIN) { RULE(0, READ) }\n")
         shutil.copyfile(self.runtime / "config.json", self.folder / "rollback/saved-config.json")
         shutil.copyfile(self.runtime / "access.acf", self.folder / "rollback/saved.acf")
         checks = []
@@ -591,8 +696,15 @@ class Collector:
                     event["producer_during"] = self.producer_progress()
                     time.sleep(3)
                 finally:
+                    event["unpause_start_mono_ns"] = time.monotonic_ns()
                     self.scope.pause(False)
                     event["operation_end_mono_ns"] = time.monotonic_ns()
+                    event["restored_utc_ns"] = time.time_ns()
+                # The producer never retries a sequence number. Require a
+                # checkpoint from a new attempt after unpause, then later
+                # sequence numbers at all three PVA names.
+                event["producer_restored"] = self.eventually(lambda: (p if
+                    (p := self.producer_progress())["last_attempt_mono_ns"] > event["operation_end_mono_ns"] else None))
             else:
                 event["action"] = "redis-client-pause"
                 event["operation_start_mono_ns"] = time.monotonic_ns()
@@ -601,17 +713,25 @@ class Collector:
                 event.update(measured)
                 event["during"] = self.probe()
                 event["producer_during"] = self.producer_progress()
-            after = self.eventually(lambda: (p if (p := self.probe())["scalar"] > before["scalar"]
-                and p["array"] > before["array"] else None))
+            minimum = event.get("producer_restored", {}).get("value", 0)
+            def recovered():
+                pva = self.probe()
+                return pva if all(pva[name] > max(before[name], minimum) for name in ("scalar", "array", "alias")) else None
+            after = self.eventually(recovered)
             event.update(after=after, producer_after=self.producer_progress())
             with self.lock:
                 event["end_mono_ns"] = time.monotonic_ns()
                 self.events.append(event)
                 self.current_event = None
+            if kind == "outage":
+                contract.validate_redis_recovery(event, self.policy)
             return event
         finally:
             with self.lock:
                 self.current_event = None
+            if kind == "outage":
+                # Preserve a partial timeline even when recovery times out.
+                write(self.folder / ("soak/" + event["id"] + ".json"), event)
 
     def workload(self, axis, index, rate=1000, samples=10000, elements=1, clients=1, action=None):
         base = self.route(axis, index, elements)
@@ -710,6 +830,7 @@ class Collector:
                     event=event_id, pva=probe, producer=progress, docker=state, rss_bytes=rss, cpu_ticks=ticks)
 
     def workloads_loop(self):
+        import rc_timing
         try:
             index = 0
             for hour in range(24):
@@ -737,15 +858,22 @@ class Collector:
                     for axis in ("reload", "backend-delay"):
                         self.proof["capacity"].append(self.workload(axis, index, rate=1000, action=axis))
                         index += 1
-                    self.action("outage")
                     # Reject a failed acceptance axis now, rather than spend
                     # the rest of a day collecting a bundle that cannot pass.
                     contract.validate_capacity(self.folder, self.proof["capacity"], self.identity,
                                                self.policy, {e["id"]: e for e in self.events})
+                if hour in (0, 23):
+                    self.action("outage")
+                    phase = "early" if hour == 0 else "late"
+                    self.proof["timing"][phase] = rc_timing.collect(self.scope, self.identity, self.policy, phase)
         except Exception as error:
             self.failure = error
 
     def collect(self):
+        import rc_timing
+        self.image(self.baseline)
+        self.image(self.identity)
+        self.proof["timing"]["startup"] = rc_timing.collect(self.scope, self.identity, self.policy, "startup")
         compatibility = self.save_compatible()
         self.begin_producer()
         self.start_ioc(self.baseline)
@@ -761,6 +889,7 @@ class Collector:
         candidate = self.observation(self.identity, "candidate", legacy=False)
         self.started_at, self.start_ns = utc(), time.monotonic_ns()
         self.worker = threading.Thread(target=self.workloads_loop, daemon=True)
+        self.scope.worker, self.scope.worker_cancelled = self.worker, self.cancelled
         journal = self.folder / "soak/observations.jsonl"
         # The first observation precedes controlled actions or workload threads.
         with journal.open("x") as stream:
@@ -786,7 +915,8 @@ class Collector:
         info = self.scope.own(self.scope.containers["ioc"])
         manifest = dict(self.identity, completed=True, start_mono_ns=self.start_ns, end_mono_ns=end_ns,
             started_at=self.started_at, ended_at=ended_at, soak_seconds=(end_ns - self.start_ns) / 1e9,
-            ioc_container=info["Id"], redis_container=self.scope.containers["redis"], tools_container=self.scope.containers["tools"],
+            ioc_container=info["Id"], image_id=info["Image"], redis_container=self.scope.containers["redis"],
+            tools_container=self.scope.containers["tools"],
             network_internal=network["Internal"], host_ports=list((info["HostConfig"].get("PortBindings") or {}).keys()),
             ioc_memory_bytes=info["HostConfig"]["Memory"], ioc_nano_cpus=info["HostConfig"]["NanoCpus"],
             config_sha256=contract.digest(self.folder / "soak/config.json"), observations_sha256=contract.digest(journal),
@@ -802,7 +932,7 @@ class Collector:
         self.start_ioc(self.baseline)
         after = self.observation(self.baseline, "baseline-restored")
         report = dict(self.identity, candidate_image=self.identity["image"], baseline_image=self.baseline["image"],
-            baseline_version="0.8.2", saved_before_candidate=True, compatibility_checks=compatibility,
+            baseline_version=self.baseline["version"], saved_before_candidate=True, compatibility_checks=compatibility,
             baseline_candidate_sha256=contract.digest(self.folder / "rollback/candidate.json"),
             config_sha256=contract.digest(self.folder / "rollback/saved-config.json"),
             acf_sha256=contract.digest(self.folder / "rollback/saved.acf"), observations=[before, candidate, after])
@@ -845,6 +975,9 @@ class Collector:
 
 def run(args):
     identity, baseline, policy, proof = prepare(args)
+    if identity["version"] == contract.RC1:
+        import rc_gateway_rollback
+        rc_gateway_rollback.preflight()
     scope = Scope(identity, args.output)
     collector = None
     try:
@@ -856,7 +989,7 @@ def run(args):
         scope.plan_image(tools)
         command("docker", "buildx", "build", "--builder", builder, "--load", "--target", "qualification-tools",
                 "--platform", "linux/amd64", "--file", str(generated), "--tag", tools,
-                "--build-arg", "REDIS_PVXS_IOC_VERSION=0.9.0", "--build-arg", "REDIS_PVXS_IOC_REVISION=" + identity["revision"],
+                "--build-arg", "REDIS_PVXS_IOC_VERSION=" + identity["version"], "--build-arg", "REDIS_PVXS_IOC_REVISION=" + identity["revision"],
                 "--build-arg", "QUALIFICATION_SCOPE=" + identity["scope"],
                 str(ROOT), timeout=2700, log=args.output / "tools-build.log")
         scope.images.append(tools)
@@ -865,20 +998,21 @@ def run(args):
         contract.require((tools_info["Os"], tools_info["Architecture"]) == ("linux", "amd64"), "qualification tools must be Linux amd64")
         write(args.output / "tools-image.json", tools_info)
         scope.start()
-        scope.create("redis", REDIS_IMAGE, ["redis-server", "--save", "", "--appendonly", "no", "--maxmemory", "64mb",
-            "--maxmemory-policy", "noeviction", "--protected-mode", "no"], memory="128m", cpus="0.5")
-        scope.create("tools", tools, ["93600"], mounts=[(args.output, "/evidence", False)], memory="2g", cpus="2")
+        scope.start_fixture_services()
         collector = Collector(scope, identity, baseline, policy, proof)
-        collector.eventually(lambda: scope.exec("redis", "redis-cli", "PING") == "PONG")
         seconds = collector.collect()
         collector.stop()
+        if identity["version"] == contract.RC1:
+            scope.remove("ioc")
+            rc_gateway_rollback.collect(collector)
         # Cleanup is part of success. The record is created only afterward;
         # eventual workflow success is still required by digest promotion.
         scope.close()
         scope = None
         record = dict(identity, schema=1, candidate_run=contract.read(args.output, "ci/candidate-run.json")["id"],
-            candidate_attempt=contract.read(args.output, "ci/candidate-run.json")["run_attempt"], checks=sorted(contract.CHECKS),
-            soak_seconds=seconds, rollback_version="0.8.2", evidence=contract.inventory(args.output))
+            candidate_attempt=contract.read(args.output, "ci/candidate-run.json")["run_attempt"],
+            checks=sorted(contract.required_checks(identity["version"], identity["revision"])),
+            soak_seconds=seconds, rollback_version=baseline["version"], evidence=contract.inventory(args.output))
         # github.token cannot outlive the mandatory 24-hour collection. Local
         # verification uses the sealed authenticated preflight responses only;
         # release promotion requires fresh live completed-run authentication.
@@ -895,7 +1029,13 @@ def run(args):
             errors.append("collector stop: " + str(error))
         finally:
             try:
-                if scope:
+                worker = getattr(collector, "worker", None)
+                if scope and worker and worker.is_alive():
+                    # Do not recover, remove or rewrite the ownership journal
+                    # from this thread. The workflow runs --cleanup only once
+                    # this collector process and its daemon worker have exited.
+                    errors.append("active worker still owns private runtime, cleanup deferred to --cleanup")
+                elif scope:
                     scope.close()
             except BaseException as error:
                 errors.append("private scope cleanup: " + str(error))

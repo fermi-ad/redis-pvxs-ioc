@@ -14,12 +14,10 @@ qualification scope. The published v0.9.0 evidence includes the macOS developmen
 checks required at that release; its source, fixtures and release archives remain
 historical evidence.
 
-For [v1.0 planning (#144)](https://github.com/fermi-ad/redis-pvxs-ioc/issues/144),
-Linux arm64 release images and qualification are an explicit pending scope
-decision, currently leaning toward exclusion. No arm64 expansion is part of this
-CI change. Any future platform expansion should prioritize Linux arm64 over
-macOS and require an identified deployment need. Fleet deployment is a separate
-task.
+For RC1, use the [readiness checklist](roadmap-v1.0.md) and
+[support and maintenance policy](maintenance.md). The Linux amd64 image uses
+official EPICS sources with the [XRM patch](../patches/pvxs/README.md). Retain
+the approved patch manifest in the image and release evidence.
 
 ## Prepare, validate, then promote
 
@@ -40,16 +38,12 @@ task.
    attestations, source revisions and validation logs in the
    `release-candidate-<run>-<attempt>` workflow artifact. Candidate publication
     never changes a stable release tag or `latest`.
-3. For stable 0.9.0 and later, complete the separate qualification workflow on
-   the same commit and digest: integration/sanitizer/native checks, 600 exact
-   1080p Mono8 frames, capacity evidence, a 24-hour amd64 soak, and rollback to
-   the saved 0.8.2 image/configuration. The promotion tool requires the successful
-   `.github/workflows/qualify-image.yml` run and its
-   `release-qualification-<run>-<attempt>/qualification.json` artifact. Until that
-   qualification workflow and all evidence exist, stable promotion fails closed.
-   [The qualification procedure](qualification.md) defines the measured proof
-   bundle, fixture coverage and review choices. Its initial policy supports
-   exact final 0.9.0 only; later stable releases require a reviewed policy update.
+3. For `1.0.0-rc.1`, run [qualification](qualification.md) on the same
+   commit and digest. Verify the successful qualification run, all timing
+   limits, both rollback profiles, and the retained
+   `release-qualification-<run>-<attempt>/qualification.json`. Have the
+   independent reviewer verify the evidence. **Stop here for RC readiness.**
+   The remaining steps require a release decision.
 4. Tag that exact merged commit with `v${VERSION}` and push the tag. Tag pushes
    do not build or publish an image.
 5. Dispatch **Publish redis-pvxs-ioc release image** from `main`, supplying the
@@ -70,13 +64,14 @@ task.
    the new release unpublished. Retries verify existing published assets without
    replacing them, add only missing files, and never withdraw a published release.
    The evidence archive is reproducible across local extraction timestamps.
-7. Open and merge a post-release pin-sync PR updating every checked-in main-runtime
-   image example to `image:v${VERSION}@sha256:<digest>`.
+7. Only after publication of a new latest stable release, open a pull
+   request to update the runtime examples to `image:v${VERSION}@sha256:<digest>`.
+   Keep the demo and deployment examples on the approved stable digest
+   when publishing a prerelease.
 
-A final release candidate must already contain its final version: qualify
-`VERSION=0.9.0` before publishing v0.9.0. A `0.9.0-rc.1` binary cannot be relabeled
-as `0.9.0`. Any runtime/dependency change creates a new candidate and invalidates
-qualification of the prior digest.
+The RC binary must report `1.0.0-rc.1`. The final stable version requires its
+own source, version, reviewed policy and qualification. Do not relabel a
+prerelease. A runtime, dependency or policy change invalidates the prior run.
 
 ## Build evidence
 
@@ -119,15 +114,15 @@ cleanup removes only the test's own services and temporary configuration.
 
 If validation fails, preserve its logs, fix the linked issue, and qualify a new
 candidate. Do not overwrite a published release tag or bypass promotion with a
-manual build/push. The same checked-in promotion tool may be run by a maintainer
+manual build/push. After release authorization, a maintainer may run the checked-in promotion tool
 with `GH_TOKEN`, registry authentication, and a checkout of the reviewed tag:
 
 ```sh
-python3 scripts/release-image.py promote --tag v0.9.0 \
+python3 scripts/release-image.py promote --tag v1.0.0-rc.1 \
   --candidate-run CANDIDATE_RUN_ID --qualification-run QUALIFICATION_RUN_ID
 ```
 
-Stable 0.9.0 additionally requires `--qualification-run RUN_ID`. The promotion
+RC1 and stable versions from 0.9.0 require `--qualification-run RUN_ID`. The promotion
 mechanism uses Docker's [manifest-copy behavior](https://docs.docker.com/reference/cli/docker/buildx/imagetools/create/)
 with `--prefer-index=false` and verifies the destination digest after each tag.
 

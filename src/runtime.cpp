@@ -529,6 +529,19 @@ private:
     std::condition_variable cv;
   };
 
+  bool matchesConfirmation(const ValueType& expectedRaw, const ValueType& raw) const {
+    if (!valuesEqual(expectedRaw, raw)) return false;
+    if constexpr (std::is_floating_point_v<T>) {
+      // A finite sample inside the raw tolerance can still overflow in served units.
+      if (config_.transform) {
+        const auto finite = [&](T item) { return std::isfinite(applyForwardTransform(config_, item)); };
+        if constexpr (Array) return std::all_of(raw.begin(), raw.end(), finite);
+        else return finite(raw);
+      }
+    }
+    return true;
+  }
+
   bool decode(const RedisAdapter::Attrs& fields, ValueType& raw) const {
     if constexpr (Array) return RedisAdapter::decodeArray(fields, raw, limits_.maxPayloadBytes);
     else return RedisAdapter::decodeScalar(fields, raw, limits_.maxPayloadBytes);
@@ -655,7 +668,7 @@ private:
             pending.error = std::make_shared<const std::string>("confirmation source epoch changed; not retried");
             pending.cv.notify_all();
           } else if (!pending.done && RedisAdapter::compareStreamIds(streamId, pending.afterId) > 0 &&
-              valuesEqual(pending.expectedRaw, raw)) {
+              matchesConfirmation(pending.expectedRaw, raw)) {
             pending.done = true;
             pending.cv.notify_all();
           }
@@ -730,14 +743,13 @@ private:
       }
       current = config_;
     }
-    ValueType present{};
+    ValueType raw{};
     try {
-      if constexpr (Array) present = arrayValueFrom<T>(value);
-      else present = scalarValueFrom<T>(value);
+      if constexpr (Array) raw = applyInverseTransform(current, arrayValueFrom<T>(value));
+      else raw = applyInverseTransform(current, scalarValueFrom<T>(value));
     } catch (const std::exception& ex) {
       request->error(std::string("invalid put value: ") + ex.what()); return;
     }
-    const auto raw = applyInverseTransform(current, present);
     std::shared_ptr<PendingPut> pending;
     if (current.confirm) {
       if (request->stopped()) return;

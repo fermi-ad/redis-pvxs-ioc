@@ -10,7 +10,47 @@
 
 using namespace redis_pvxs_ioc;
 
+template<typename T>
+void checkFloatingWrites() {
+  using Limits = std::numeric_limits<T>;
+  PVConfig pv;
+  const auto rejects = [&](const auto& value) {
+    try { applyInverseTransform(pv, value); }
+    catch (const std::invalid_argument&) { return true; }
+    return false;
+  };
+  const std::vector<T> finite{1, 17};
+  for (const T invalid : {Limits::quiet_NaN(), Limits::infinity(), -Limits::infinity()}) {
+    assert(!valuesEqual(T{17}, invalid) && !valuesEqual(invalid, T{17}));
+    assert(!valuesEqual(invalid, invalid));
+    const std::vector<T> mixed{1, invalid};
+    assert(!valuesEqual(finite, mixed) && !valuesEqual(mixed, finite));
+    assert(rejects(invalid) && rejects(mixed));
+  }
+  assert(valuesEqual(T{1}, T{1} + 8 * Limits::epsilon()));
+  assert(!valuesEqual(T{1}, T{1} + 9 * Limits::epsilon()));
+  assert(valuesEqual(T{0}, -T{0}));
+  assert(valuesEqual(std::vector<T>{}, std::vector<T>{}));
+  assert(!valuesEqual(finite, std::vector<T>{1}));
+  pv.transform = LinearTransformConfig{0.5, 0};
+  assert(rejects(Limits::max()) && rejects(std::vector<T>{1, -Limits::max()}));
+  assert(applyInverseTransform(pv, finite) == (std::vector<T>{2, 34}));
+  pv.transform = LinearTransformConfig{1, -Limits::max()};
+  assert(rejects(Limits::max()));
+  if constexpr (std::is_same_v<T, float>) {
+    const double huge = std::numeric_limits<double>::max();
+    pv.transform = LinearTransformConfig{huge, 0};
+    assert(rejects(T{1}) && !std::isfinite(applyForwardTransform(pv, T{1})));
+    pv.transform = LinearTransformConfig{1, -huge};
+    assert(rejects(finite));
+    pv.transform = LinearTransformConfig{1e-100, 0};
+    assert(rejects(T{0}));
+  }
+}
+
 int main() {
+  checkFloatingWrites<float>();
+  checkFloatingWrites<double>();
   PVConfig pv;
   pv.name = "test";
   pv.type = PrimitiveType::Float64;

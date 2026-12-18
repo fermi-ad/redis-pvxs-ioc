@@ -1,67 +1,74 @@
-# Path to v1.0.0
+# Readiness for 1.0.0-rc.1
 
-[Issue #144](https://github.com/fermi-ad/redis-pvxs-ioc/issues/144) tracks the
-release scope, decisions, implementation PRs and qualification evidence. The
-[v0.9 roadmap](roadmap-v0.9.md) is the historical planning record for the released
-version. This branch begins 1.0 preparation; it does not establish release
-qualification or change `VERSION`.
+The [scope decision](https://github.com/fermi-ad/redis-pvxs-ioc/issues/144) sets
+the target for the first release candidate. The gate ends at **ready to tag**.
+Preparing this source tree does not establish that the image passed qualification.
+Creating a release tag, publishing the release and deploying it are separate steps.
 
-## Platform decisions
+## Required scope
 
-Linux amd64 is the primary required release and validation target. Removing
-macOS CI and its forward qualification requirement is the early prerequisite
-tracked in [#145](https://github.com/fermi-ad/redis-pvxs-ioc/issues/145). Historical
-release evidence and existing Darwin build code are retained.
+- Qualify Linux amd64. Treat Linux arm64 results as informational. The Pi
+  hardware bridge stays in its application repository.
+- Use official EPICS Base and PVXS source revisions. Keep the [XRM extension](../patches/pvxs/README.md)
+  in a reviewed patch with verifiable input and output hashes. The exception
+  applies only to the PVXS gateway API.
+- Preserve [schema compatibility](configuration.md#schema-compatibility), Redis
+  payloads, timestamp semantics, readback confirmation, alarms, access security
+  and the public PV names of supported configurations.
+- Qualify the current sixteen-channel ES profile, gateway operations and aliases,
+  both Redis reader modes, scalar and array traffic, imaging and discovery.
+  Exercise the Allison and Pi interfaces with simulated devices.
+- Require the [24-hour test and four deadlines](qualification.md), tested
+  recovery to both baselines and independent review of retained evidence.
 
-Existing Linux arm64 CI remains informational. Linux arm64 image publication
-and qualification are an explicit optional 1.0 scope decision, currently leaning
-toward exclusion. No arm64 expansion is part of the prerequisite. If platform
-support expands, prioritize Linux arm64 ahead of macOS and document the deployment
-need before adding release gates.
+Additional XRM layouts, waveform statistics, large waveform defaults, Redis
+definitions, transport changes, new command IDs and general normative-type
+expansion require separate scope decisions. The
+[0.9 roadmap](roadmap-v0.9.md) records earlier proposals.
 
-## Branch and review structure
+## Review and integration
 
-| Branch or PR | Purpose |
-| --- | --- |
-| `main` | Reviewed mainline and the source for final release qualification. |
-| `dev/v1.0.0` | Shared integration branch for reviewed 1.0 changes. |
-| Focused `dev/*` PRs into `dev/v1.0.0` | Review and test each change before integration. |
-| Draft `dev/v1.0.0` PR into `main` | Review the combined changes and land the batch with one merge. |
+1. Synchronize main into `dev/v1.0.0` through a reviewed pull request. Preserve
+   commit ancestry. Do not force-push the shared branch.
+2. Review focused changes and resolve conflicts on the integration branch.
+   Demonstrate an allowed gateway read and a denied write using the official
+   dependency pins. Verify clean builds with both default and optional features.
+3. Review the [open fault reports](#open-fault-reports) and the
+   [profile evidence](qualification.md#consumer-and-installation-checks).
+   Record each release decision in
+   [#144](https://github.com/fermi-ad/redis-pvxs-ioc/issues/144).
+4. Obtain independent Instrumentation code-owner approval of the combined
+   [integration PR](https://github.com/fermi-ad/redis-pvxs-ioc/pull/147).
+   Require Linux minimal, sanitizer and image checks. Merge to main with a
+   merge commit. Confirm the exact revision before starting release workflows.
+5. Follow [candidate preparation](releasing.md) and
+   [qualification](qualification.md). Retain the same image digest throughout.
+   Verify rollback, artifact availability and
+   [maintainer handoff](maintenance.md).
 
-Keep the umbrella PR linked from #144 and maintain its list of constituent PRs.
-Each focused PR links its owning issue and #144, describes its validation, and
-targets `dev/v1.0.0`. Review dependent changes in order; integrate their
-prerequisites before branching the next dependent change. Independent changes
-can proceed in parallel.
+## Open fault reports
 
-The integration branch requires an Instrumentation code-owner approval and
-successful Linux amd64 minimal, sanitizer and image validation. The existing
-workflows already validate PRs targeting `dev/**`; Linux arm64 remains
-informational. Merge reviewed changes into the integration branch as they are
-ready. Mainline receives the accumulated batch only when the umbrella PR is
-ready and its required review and CI checks pass. Use a merge commit for that
-final merge to retain the constituent history.
+Two Linux amd64 development runs provide partial evidence. The runtime
+Docker build at `a29dcec` passed 60 of 60 CTests. The earlier ASan/UBSan
+build at `2c5f013` passed 59 of 59. The sanitizer result covers only that
+earlier revision. Neither run qualifies the final candidate.
 
-The macOS CI prerequisite is an exception to the batch: open it against `main`
-so runner retirement does not block current mainline validation. After it merges,
-bring it into `dev/v1.0.0` through a synchronization PR from `main`. Bring later
-mainline fixes across the same way; do not force-push or rebase the shared
-integration branch. Keep focused PRs current with their target before merging.
+| Report | Development coverage | Remaining risk |
+| --- | --- | --- |
+| [#4, transient alias reads](https://github.com/fermi-ad/redis-pvxs-ioc/issues/4) | [Resource reloads](../tests/reload_resources_e2e.py) check a retained alias and a pending PUT across three changes. The original Linux test passed 30 additional repetitions on `a29dcec`. [Transaction tests](../tests/transaction_tests.cpp) check failed policy activation and a canonical monitor across alias replacement. | A follow-up test read the retained alias without retries during five unrelated alias changes per run. All ten runs passed against the same Linux binary. Sampling can miss a shorter interruption. |
+| [#24, allocator failure](https://github.com/fermi-ad/redis-pvxs-ioc/issues/24) | Separate tests exercise [repeated commands](../tests/rc_consumers_tests.cpp), [reconnection](../tests/source_health_pva_tests.cpp) and [timestamp changes](../tests/runtime_tests.cpp). | These tests do not reproduce the reported allocator failure or establish its cause. Review the combined workload and sanitizer output on the final source. |
 
-Use `Refs #...` in focused PRs and track "integrated" separately from "released"
-in #144. Close completed implementation issues when their changes reach `main`;
-merging a PR into the integration branch alone does not complete release work.
+Keep both reports open. Hold the readiness decision until the release
+lead and independent reviewer record a disposition for each in
+[#144](https://github.com/fermi-ad/redis-pvxs-ioc/issues/144).
+Include the revision, workload, results, reproduction limits and reason
+for blocking or proceeding. A reproducible failure on a supported path
+blocks RC1. Passing the listed tests does not establish a fix.
 
-## Final integration and qualification
+## Readiness decision
 
-Before marking the umbrella PR ready, synchronize current `main`, reconcile all
-required roadmap items or explicit dispositions in #144, and obtain green CI on
-the resulting combined changes. Preserve mainline branch protection and the
-required independent code-owner review.
-
-Final candidate publication, qualification and promotion retain the existing
-source and trust checks. Qualification evidence must refer to the exact merged
-`main` revision and immutable image digest; integration-branch CI does not replace
-it. Extending the currently exact-v0.9.0 qualification policy for the 1.0 RC,
-including the required seven-day representative soak, remains separate work in
-#144. Production fleet deployment remains separate.
+The release lead and independent reviewer must identify the same merge commit,
+dependency revisions, XRM patch, image digest, workflow runs and evidence.
+A missed deadline, incomplete evidence or unresolved blocker prevents tagging.
+If the candidate changes, repeat qualification. Keep the previous release and
+production installations unchanged.

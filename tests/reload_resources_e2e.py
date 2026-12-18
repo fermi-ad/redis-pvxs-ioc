@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Unrelated backend/alarm edits must preserve cached values and pending puts."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import copy
 import json
 import os
@@ -11,6 +12,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 
@@ -154,6 +156,44 @@ def main():
                 assert "value int64_t = 4" in get("SYS:reload:config:generation")
                 publish("reload-other-next", "read", 43.)
                 wait_for(lambda: "value double = 43" in get("TEST:other"), "old generation survives rejection")
+
+                # Repeatedly resolve and read the retained alias while the
+                # other PV's alias changes. Do not retry a failed alias GET.
+                wait_for(lambda: "value double = 9" in get("TEST:keepAlias"), "updated alias")
+                started = threading.Event()
+                finished = threading.Event()
+
+                def read_retained():
+                    count = 0
+                    while not finished.is_set():
+                        output = get("TEST:keepAlias")
+                        assert "value double = 9" in output, output
+                        count += 1
+                        started.set()
+                    return count
+
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    reads = pool.submit(read_retained)
+                    try:
+                        if not started.wait(4):
+                            reads.result(timeout=1)
+                            raise AssertionError("retained alias reader did not start")
+                        for generation in range(5, 10):
+                            alias = f"TEST:otherAlias{generation}"
+                            config["pvs"][1]["aliases"] = [alias]
+                            path.write_text(json.dumps(config))
+                            ioc.send_signal(signal.SIGHUP)
+                            wait_for(lambda: f"value int64_t = {generation}" in get("SYS:reload:config:generation"),
+                                     "alias reload committed")
+                            assert "value double = 43" in get(alias)
+                            assert "value double = 9" in get("TEST:keep")
+                            if reads.done():
+                                reads.result()
+                    finally:
+                        finished.set()
+                    count = reads.result()
+                    assert count >= 5, count
+                    print(f"{count} consecutive retained alias reads across five alias changes")
                 print("reader-mode, backend and alarm reloads preserve unchanged cached values, alias puts and readers")
             except Exception as error:
                 print((directory / "ioc.log").read_text(), file=sys.stderr)

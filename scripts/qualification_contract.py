@@ -43,7 +43,7 @@ RC_TESTS = {"base_access_link", "pvxs_patch_tests", "xrm_demux_tests", "xrm_capt
             "operation_queue_tests", "operation_runtime_tests", "dispatch_denial_audit_tests", "access_control_tests",
             "model_tests", "runtime_tests", "reload_monitor_tests", "registry_runtime_tests", "transaction_tests",
             "reload_resources_e2e", "source_health_tests", "source_time_tests"}
-KEYSPACE_TESTS = {"runtime_tests_keyspace", "reload_monitor_tests_keyspace",
+KEYSPACE_TESTS = {"keyspace_notification_recovery", "runtime_tests_keyspace", "reload_monitor_tests_keyspace",
                   "ntndarray_runtime_tests_keyspace", "source_health_tests_keyspace"}
 NATIVE_EVIDENCE = {
     "native (macos-14, none)": "macos-minimal",

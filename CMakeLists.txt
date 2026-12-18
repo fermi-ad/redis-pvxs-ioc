@@ -600,6 +600,12 @@ if(REDIS_PVXS_IOC_BUILD_TESTS)
       --notify-keyspace-events Kt -- $<TARGET_FILE:${_reader_test}> --keyspace)
     set_tests_properties(${_reader_test}_keyspace PROPERTIES TIMEOUT 75)
   endforeach()
+  add_executable(keyspace_notification_recovery tests/keyspace_notification_recovery.cpp)
+  target_link_libraries(keyspace_notification_recovery PRIVATE redis-pvxs-ioc-core)
+  add_test(NAME keyspace_notification_recovery COMMAND ${Python3_EXECUTABLE}
+    ${CMAKE_SOURCE_DIR}/scripts/run-with-redis.py --redis-server ${REDIS_SERVER_EXECUTABLE}
+    --notify-keyspace-events Kt --timeout 30 -- $<TARGET_FILE:keyspace_notification_recovery>)
+  set_tests_properties(keyspace_notification_recovery PROPERTIES TIMEOUT 45)
   add_executable(ndarray_transfer tests/ndarray_transfer.cpp)
   target_link_libraries(ndarray_transfer PRIVATE redis-pvxs-ioc-core)
   add_test(NAME ndarray_transfer_e2e COMMAND ${Python3_EXECUTABLE}

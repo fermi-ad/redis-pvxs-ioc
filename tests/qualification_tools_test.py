@@ -1055,7 +1055,8 @@ class RcQualificationTests(unittest.TestCase):
         for job, log in logs.items():
             path = self.folder / log
             content = path.read_text()
-            tests = ["base_access_link", "runtime_tests_keyspace", "model_tests", "rc_consumers_tests", "rc_scale_profiles", "rc_scale_e2e",
+            tests = ["base_access_link", "keyspace_notification_recovery", "runtime_tests_keyspace",
+                     "model_tests", "rc_consumers_tests", "rc_scale_profiles", "rc_scale_e2e",
                      "xrm_capture_integration", "gateway_pva_tests", "rc_xrm_recovery_e2e"]
             if "none" in job:
                 tests += ["pva_native_reference_e2e"]

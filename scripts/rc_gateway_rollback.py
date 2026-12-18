@@ -176,7 +176,8 @@ def _failure(scope, role, argv):
 def _interrupt(collector, peers, get, folder):
     base, app = peers["BASE"], peers["APP"]
     control = PREFIX + "BASE:CONTROL"
-    fault = dict(before=get(control))
+    app_control = PREFIX + "APP:CONTROL"
+    fault = dict(before=get(control), app_before=get(app_control))
     # Load mode keeps one native monitor on each peer until stdin closes.
     with _fixture(collector.scope, folder, "monitors", _probe("load", "--monitors", "2")) as monitors:
         fault["monitors"] = monitors()
@@ -185,7 +186,10 @@ def _interrupt(collector, peers, get, folder):
         require(base("stop") == {}, "ICM BASE did not stop")
         fault["stopped_ns"] = time.monotonic_ns()
         fault["failed_get"] = _failure(collector.scope, "tools", _probe("get", "--name", control))
-        fault["app_during"] = get(PREFIX + "APP:CONTROL")
+        require(app("post CONTROL") == {}, "ICM APP update failed during BASE outage")
+        fault["app_published_ns"] = time.monotonic_ns()
+        fault["app_during"] = get(app_control)
+        fault["app_received_ns"] = time.monotonic_ns()
         fault["app_still_active"] = app("stats")["pvs"]["NESTED"]["active"]
         fault["restarted"] = base("start")
         fault["started_ns"] = time.monotonic_ns()
@@ -198,13 +202,15 @@ def _interrupt(collector, peers, get, folder):
 
 def _counters(peers):
     counters = dict(gets=0, puts=0, mutations=0)
+    controls = {}
     for role, peer in peers.items():
         stats = peer("stats")["pvs"]
         require(set(stats) == set(_names(role)), "ICM peer inventory changed")
+        controls[role] = stats["CONTROL"]["gets"]
         for fields in stats.values():
             for key in counters:
                 counters[key] += integer(fields.get(key), "ICM upstream " + key)
-    return counters
+    return dict(counters, control_gets=controls)
 
 
 def _observe(collector, phase, folder, peers):
@@ -238,6 +244,9 @@ def _observe(collector, phase, folder, peers):
         observation["after"] = {name: get(name) for name in (ALIAS, CANONICAL)}
         if phase == "candidate":
             observation["disconnect"] = _interrupt(collector, peers, get, folder)
+        else:
+            # Keep both peers alive across rollback. Only the gateway restarts.
+            observation["controls"] = {role: get(PREFIX + role + ":CONTROL") for role in peers}
         observation["inspect"] = scope.own(container)
     finally:
         scope.remove("ioc")
@@ -320,7 +329,9 @@ def _runtime(observation, identity, soak, seen):
 
 def _disconnect(fault, peer, start, end):
     stopped = integer(fault.get("stopped_ns"), "ICM stop", start + 1, end)
-    started = integer(fault.get("started_ns"), "ICM restart", stopped + 1, end)
+    app_sent = integer(fault.get("app_published_ns"), "ICM APP publication", stopped + 1, end)
+    app_received = integer(fault.get("app_received_ns"), "ICM APP receipt", app_sent + 1, end)
+    started = integer(fault.get("started_ns"), "ICM restart", app_received + 1, end)
     published = integer(fault.get("published_ns"), "ICM fresh publication", started + 1, end)
     integer(fault.get("received_ns"), "ICM receipt", published + 1, end - 1)
     failed = fault.get("failed_get", {})
@@ -333,7 +344,8 @@ def _disconnect(fault, peer, start, end):
             and failed.get("stderr", "").endswith(" while GET " + target)
             and any(text in failed["stderr"] for text in ("Timeout", "deadline exceeded", "upstream disconnected"))
             and fault.get("restarted") == peer
-            and (fault.get("before"), fault.get("app_during"), fault.get("after")) == (10, 20, 123),
+            and (fault.get("before"), fault.get("app_before"), fault.get("app_during"),
+                 fault.get("after")) == (10, 20, 123, 123),
             "ICM outage, surviving APP traffic or fresh BASE recovery missing")
 
 
@@ -370,7 +382,9 @@ def verify(directory, identity):
             "ICM rollback did not use the private RC qualification runtime")
     _pin(report.get("custom_image", {}))
     sources = _sources(report.get("peers", {}))
-    require(report.get("discovery") == PUBLISHED and report.get("initial") == dict(gets=0, puts=0, mutations=0),
+    controls = dict(BASE=0, APP=0)
+    require(report.get("discovery") == PUBLISHED
+            and report.get("initial") == dict(gets=0, puts=0, mutations=0, control_gets=controls),
             "ICM discovery missing or executed native operations")
     expected = _inputs()
     revision, expected["gateway.yaml"] = _check_catalog(folder, sources)
@@ -403,8 +417,17 @@ def verify(directory, identity):
         counters = observation.get("counters", {})
         # Observe compares all seven alias/canonical pairs plus eight native GETs.
         # Four explicit readbacks bracket the denied operation in each phase.
-        gets = integer(counters.get("gets"), "ICM forwarded reads", gets + 26)
+        # Both peers publish 123. Check that the reads reached each distinct
+        # upstream CONTROL route before, during and after rollback.
+        reads = 2 if phase == "candidate" else 1
+        for role in controls:
+            controls[role] = integer(counters.get("control_gets", {}).get(role), role + " CONTROL reads",
+                                     controls[role] + reads)
+        gets = integer(counters.get("gets"), "ICM forwarded reads", gets + 26 + 2 * reads)
         for name in ("puts", "mutations"):
             require(integer(counters.get(name), "ICM upstream " + name) == 0, "denied ICM PUT reached a peer")
         if phase == "candidate":
             _disconnect(observation.get("disconnect", {}), report["peers"]["BASE"], start, previous)
+        else:
+            expected_controls = dict(BASE=10, APP=20) if phase == "before" else dict(BASE=123, APP=123)
+            require(observation.get("controls") == expected_controls, "ICM peer values differ across rollback")

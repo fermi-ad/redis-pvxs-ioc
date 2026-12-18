@@ -41,7 +41,7 @@ def write_gateway_rollback(directory, identity):
             (folder / stage / name).write_bytes(data)
     report = dict(identity=identity, custom_image=_custom_image(), peers=peers, discovery=gateway.PUBLISHED,
                   tools_container=soak["tools_container"], redis_container=soak["redis_container"],
-                  initial=dict(gets=0, puts=0, mutations=0), observations=[])
+                  initial=dict(gets=0, puts=0, mutations=0, control_gets=dict(BASE=0, APP=0)), observations=[])
     value = {gateway.ALIAS: 32, gateway.CANONICAL: 32}
     for index, phase in enumerate(gateway.PHASES):
         candidate = phase == "candidate"
@@ -55,21 +55,25 @@ def write_gateway_rollback(directory, identity):
             HostConfig=dict(NetworkMode="container:" + soak["tools_container"], ReadonlyRootfs=True, CapDrop=["ALL"]),
             Args=["--config", "/fixture/config.yaml"],
             Mounts=[dict(Type="bind", Destination="/fixture", RW=False, Source=str(folder / phase))])
+        reads = (1, 3, 4)[index]
         record = dict(phase=phase, inspect=info, binary=f"redis-pvxs-ioc {version} ({rev})", hashes=hashes,
             start_mono_ns=start, end_mono_ns=start + 8 * 10**9, proxy=gateway.PUBLISHED,
             aliases=dict(argv=gateway._probe("observe", "--aliases"), result={"passed": "observe"}),
             before=value, after=value,
             put=dict(argv=gateway.PUT, exit_code=1, stderr="RemoteError : access denied"),
-            counters=dict(gets=30 * (index + 1), puts=0, mutations=0))
+            counters=dict(gets=30 * (index + 1), puts=0, mutations=0, control_gets=dict(BASE=reads, APP=reads)))
         if candidate:
             control = gateway.PREFIX + "BASE:CONTROL"
             record["disconnect"] = dict(before=10, stopped_ns=start + 10**9, published_ns=start + 6 * 10**9,
                 started_ns=start + 5 * 10**9, received_ns=start + 7 * 10**9,
                 base_active=1, app_active=1, app_still_active=1,
                 monitors=dict(accepted=2, rejected=0, events=2, waveElements=262144),
-                app_during=20, restarted=peers["BASE"], after=123,
+                app_before=20, app_published_ns=start + 3 * 10**9, app_received_ns=start + 4 * 10**9,
+                app_during=123, restarted=peers["BASE"], after=123,
                 failed_get=dict(argv=gateway._probe("get", "--name", control), exit_code=1,
                                 stderr="xrm integration fixture: Timeout while GET " + control))
+        else:
+            record["controls"] = dict(BASE=10, APP=20) if phase == "before" else dict(BASE=123, APP=123)
         report["observations"].append(record)
         (folder / (phase + "-status.json")).write_bytes(gateway._json(status))
     (folder / "report.json").write_bytes(gateway._json(report))
@@ -152,6 +156,17 @@ class GatewayRollbackTests(unittest.TestCase):
         self.rejected(lambda r: r["observations"][1]["disconnect"]["restarted"].update(tcp=42003))
         self.rejected(lambda r: r["observations"][1]["disconnect"]["failed_get"].update(exit_code=0))
 
+    def test_app_must_publish_and_deliver_new_data_while_base_is_down(self):
+        self.rejected(lambda r: r["observations"][1]["disconnect"].update(app_before=123))
+        self.rejected(lambda r: r["observations"][1]["disconnect"].update(app_during=20))
+        self.rejected(lambda r: r["observations"][1]["disconnect"].update(
+            app_published_ns=r["observations"][1]["disconnect"]["stopped_ns"]))
+        self.rejected(lambda r: r["observations"][1]["disconnect"].update(
+            app_received_ns=r["observations"][1]["disconnect"]["started_ns"]))
+        self.rejected(lambda r: r["observations"][1]["counters"]["control_gets"].update(APP=2))
+        self.rejected(lambda r: r["observations"][2]["controls"].update(APP=20))
+        self.rejected(lambda r: r["observations"][2]["counters"]["control_gets"].update(BASE=3))
+
     def test_mismatched_catalog_or_policy(self):
         self.rejected(lambda r: r["observations"][1]["hashes"].pop("/tmp/discovered.yaml"))
         self.rejected(lambda r: r["observations"][2]["hashes"].update({"/fixture/access.acf": "0" * 64}))
@@ -233,17 +248,20 @@ class GatewayRollbackTests(unittest.TestCase):
 
         values = {gateway.CANONICAL: 32, gateway.ALIAS: 32, gateway.PREFIX + "BASE:CONTROL": 10,
                   gateway.PREFIX + "APP:CONTROL": 20}
+        peer_commands = []
 
         def fixture(scope, folder, name, args):
             def request(command=None):
                 if name == "monitors":
                     return records[1]["disconnect"]["monitors"]
+                if command in ("stop", "start", "post CONTROL"):
+                    peer_commands.append((name, command))
                 if command is None or command == "start":
                     return self.report["peers"][name]
                 if command == "stats":
                     return dict(pvs={"WAVEFORM": dict(active=1), "NESTED": dict(active=1)})
                 if command == "post CONTROL":
-                    values[gateway.PREFIX + "BASE:CONTROL"] = 123
+                    values[gateway.PREFIX + name + ":CONTROL"] = 123
                 return {}
             return nullcontext(request)
 
@@ -257,6 +275,8 @@ class GatewayRollbackTests(unittest.TestCase):
             gateway.collect(collector)
         self.assertEqual([call.args[2] for call in fixtures.call_args_list], ["BASE", "APP", "monitors"])
         self.assertEqual(events, [r["inspect"]["Id"] for r in records])
+        self.assertEqual(peer_commands, [("BASE", "stop"), ("APP", "post CONTROL"),
+                                         ("BASE", "start"), ("BASE", "post CONTROL")])
         self.assertEqual(scope.containers, services)
 
 

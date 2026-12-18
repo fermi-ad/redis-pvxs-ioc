@@ -263,6 +263,8 @@ add_executable(stream_capacity tools/stream_capacity.cpp)
 target_link_libraries(stream_capacity PRIVATE redis-pvxs-ioc-core)
 
 # Qualification helpers stay in the builder, not the published runtime image.
+add_executable(startup_burst tools/startup_burst.cpp)
+target_link_libraries(startup_burst PRIVATE redis-pvxs-ioc-core)
 add_executable(qualification_probe tools/qualification_probe.cpp)
 target_link_libraries(qualification_probe PRIVATE redis-pvxs-ioc-core)
 
@@ -302,6 +304,15 @@ if(REDIS_PVXS_IOC_BUILD_TESTS)
   set_tests_properties(xrm_capture_tests PROPERTIES TIMEOUT 15)
   add_executable(xrm_capture_pva_probe tests/xrm_capture_pva_probe.cpp)
   target_link_libraries(xrm_capture_pva_probe PRIVATE redis-pvxs-ioc-core)
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_test(NAME base_access_link COMMAND bash ${CMAKE_SOURCE_DIR}/tests/base_access_link.sh ${EPICS_BASE})
+    set_tests_properties(base_access_link PROPERTIES TIMEOUT 30)
+  endif()
+  add_test(NAME rc_xrm_recovery_e2e COMMAND ${Python3_EXECUTABLE}
+    ${CMAKE_SOURCE_DIR}/scripts/run-with-redis.py --redis-server ${REDIS_SERVER_EXECUTABLE}
+    --timeout 180 -- ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/rc_xrm_recovery_e2e.py
+    --bin-dir $<TARGET_FILE_DIR:redis-pvxs-ioc> --case single)
+  set_tests_properties(rc_xrm_recovery_e2e PROPERTIES TIMEOUT 200)
   add_executable(xrm_event_tests tests/xrm_event_tests.cpp)
   target_include_directories(xrm_event_tests PRIVATE tools)
   target_compile_options(xrm_event_tests PRIVATE -UNDEBUG)
@@ -425,6 +436,42 @@ if(REDIS_PVXS_IOC_BUILD_TESTS)
     ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/secret_files_e2e.py
     --ioc $<TARGET_FILE:redis-pvxs-ioc> --pvxget ${PVXS_ROOT}/bin/${EPICS_HOST_ARCH}/pvxget)
   set_tests_properties(secret_files_e2e PROPERTIES TIMEOUT 45)
+  add_executable(rc_consumers_tests tests/rc_consumers_tests.cpp)
+  target_link_libraries(rc_consumers_tests PRIVATE redis-pvxs-ioc-core)
+  target_compile_options(rc_consumers_tests PRIVATE -UNDEBUG)
+  add_test(NAME rc_consumers_tests COMMAND ${Python3_EXECUTABLE}
+    ${CMAKE_SOURCE_DIR}/scripts/run-with-redis.py --redis-server ${REDIS_SERVER_EXECUTABLE}
+    -- $<TARGET_FILE:rc_consumers_tests>)
+  set_tests_properties(rc_consumers_tests PROPERTIES TIMEOUT 75)
+
+  add_test(NAME rc_burst_e2e COMMAND ${Python3_EXECUTABLE}
+    ${CMAKE_SOURCE_DIR}/scripts/run-with-redis.py --redis-server ${REDIS_SERVER_EXECUTABLE}
+    -- ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/rc_burst_tools_test.py
+    --ioc $<TARGET_FILE:redis-pvxs-ioc> --client $<TARGET_FILE:startup_burst>)
+  set_tests_properties(rc_burst_e2e PROPERTIES TIMEOUT 60)
+
+  add_test(NAME rc_fleet_tools_test COMMAND ${Python3_EXECUTABLE}
+    ${CMAKE_SOURCE_DIR}/tests/rc_fleet_tools_test.py)
+  set_tests_properties(rc_fleet_tools_test PROPERTIES TIMEOUT 15)
+  add_test(NAME rc_scale_tools_test COMMAND ${Python3_EXECUTABLE}
+    ${CMAKE_SOURCE_DIR}/tests/rc_scale_tools_test.py)
+  set_tests_properties(rc_scale_tools_test PROPERTIES TIMEOUT 15)
+  add_test(NAME rc_scale_profiles COMMAND ${Python3_EXECUTABLE}
+    ${CMAKE_SOURCE_DIR}/tests/rc_scale_profiles.py --ioc $<TARGET_FILE:redis-pvxs-ioc>)
+  # Instrumented YAML parsing can take over three minutes across all four
+  # catalogs. This offline check has no effect on the PVA timing limits.
+  if(CMAKE_CXX_FLAGS MATCHES "-fsanitize=")
+    set_tests_properties(rc_scale_profiles PROPERTIES TIMEOUT 480)
+  else()
+    set_tests_properties(rc_scale_profiles PROPERTIES TIMEOUT 180)
+  endif()
+  add_test(NAME rc_scale_e2e COMMAND ${Python3_EXECUTABLE}
+    ${CMAKE_SOURCE_DIR}/scripts/run-with-redis.py --redis-server ${REDIS_SERVER_EXECUTABLE}
+    --notify-keyspace-events Kt --timeout 270 -- ${Python3_EXECUTABLE}
+    ${CMAKE_SOURCE_DIR}/tests/rc_scale_profiles.py --ioc $<TARGET_FILE:redis-pvxs-ioc>
+    --pvxget ${PVXS_ROOT}/bin/${EPICS_HOST_ARCH}/pvxget)
+  set_tests_properties(rc_scale_e2e PROPERTIES TIMEOUT 300 RUN_SERIAL TRUE)
+
   add_executable(runtime_tests tests/runtime_tests.cpp)
   target_link_libraries(runtime_tests PRIVATE redis-pvxs-ioc-core)
   target_compile_options(runtime_tests PRIVATE -UNDEBUG)

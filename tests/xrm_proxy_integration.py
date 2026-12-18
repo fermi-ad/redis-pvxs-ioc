@@ -105,11 +105,15 @@ def subprocess_log(command, log_path):
         finally:
             if process.poll() is None:
                 process.terminate()
+                # LeakSanitizer scans the full catalog and the monitor load at
+                # exit. Allow time for the scan while still requiring exit 0.
+                grace = 20 if os.environ.get("ASAN_OPTIONS") else 5
                 try:
-                    process.wait(timeout=5)
+                    process.wait(timeout=grace)
                 except subprocess.TimeoutExpired:
                     process.kill()
                     process.wait(timeout=5)
+                    raise AssertionError(f"{log_path.name} exceeded {grace}s shutdown deadline")
 
 
 def total(stats, key):
